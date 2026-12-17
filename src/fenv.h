@@ -65,6 +65,9 @@ struct FenvManifest {
     std::string scene;                  // the baked scene (scene_bake.h): when present it IS the home, sources are info
     std::string world;                  // world.json (core/world.h): spawns, seats, walls, walkable areas
     std::string studioVersion;          // "studio": the Frame Studio that saved it ("v0.2.3"; "" for files from before v0.2)
+    // "release": the environment's own version, as its maker numbers it ("1.2", "2.0.1"; "" none given). Frame Home
+    // shows it, and offers a copy on GitHub with a higher one as an update (fenvCompareReleases).
+    std::string release;
     uint32_t sceneVersion = 0;          // "sceneVersion": the baked scene's format (scene_bake.h; 0: not written, before 2026-11)
     WorldSettings settings;             // the world's own render settings (world_settings.h): none set = the headset's
     // What it needs a reader to understand ("splats", ...): a reader that doesn't know one refuses the file with "needs
@@ -144,6 +147,7 @@ inline std::string manifestJson(const FenvManifest& m) {
     if (!m.scene.empty()) j += ",\n  \"scene\": " + quote(m.scene);
     if (!m.world.empty()) j += ",\n  \"world\": " + quote(m.world);
     if (!m.studioVersion.empty()) j += ",\n  \"studio\": " + quote(m.studioVersion);
+    if (!m.release.empty()) j += ",\n  \"release\": " + quote(m.release);
     if (m.sceneVersion) j += ",\n  \"sceneVersion\": " + std::to_string(m.sceneVersion);
     if (!m.settings.empty() || !m.settings.tuned.empty()) j += ",\n  \"settings\": " + m.settings.toJson();
     if (!m.needs.empty()) {
@@ -416,11 +420,12 @@ inline bool fenvParseManifest(const std::string& json, FenvManifest& m) {
         if (doc.has("world") && fenv_detail::safeMember(doc["world"].asString())) m.world = doc["world"].asString();
         if (doc.has("settings")) m.settings.fromValue(doc["settings"]);
         m.studioVersion = doc["studio"].asString();
+        m.release = doc["release"].asString();
         if (doc.has("sceneVersion")) m.sceneVersion = static_cast<uint32_t>(std::max<int64_t>(0, doc["sceneVersion"].asInt()));
         for (size_t i = 0; i < doc["requires"].size(); ++i) m.needs.push_back(doc["requires"][i].asString());
         m.version = std::max<int64_t>(1, doc["version"].asInt());
         static const char* kKnown[] = {"format", "version", "name", "sources", "models", "splats", "edits", "thumbnail", "scene", "world",
-                                       "settings", "requires", "studio", "sceneVersion"};
+                                       "settings", "requires", "studio", "sceneVersion", "release"};
         for (const auto& kv : doc.objVal)
             if (std::none_of(std::begin(kKnown), std::end(kKnown), [&](const char* k) { return kv.first == k; }))
                 m.unknown += ",\n  " + fenv_detail::quote(kv.first) + ": " + fenv_detail::toJson(kv.second);
@@ -447,6 +452,38 @@ inline std::string fenvMissingFeatures(const FenvManifest& m) {
 }
 
 // Reads fenv.json (and, if asked, the thumbnail bytes) without extracting anything else.
+// An environment's release as written ("v1.2" and "1.2" alike; "" when it has none).
+inline std::string fenvReleaseClean(std::string r) {
+    r.erase(0, r.find_first_not_of(" \t"));
+    r.erase(r.find_last_not_of(" \t") + 1);
+    if (!r.empty() && (r[0] == 'v' || r[0] == 'V')) r.erase(0, 1);
+    return r.size() > 32 ? r.substr(0, 32) : r;
+}
+// Which release is newer: < 0 a is older, 0 the same, > 0 a is newer. Numbers part by part ("1.10" after "1.9",
+// "2" the same as "2.0"); a part with letters compares as text ("1.2-beta" before "1.2"). None given is oldest.
+inline int fenvCompareReleases(const std::string& a0, const std::string& b0) {
+    const std::string a = fenvReleaseClean(a0), b = fenvReleaseClean(b0);
+    if (a.empty() || b.empty()) return a.empty() == b.empty() ? 0 : a.empty() ? -1 : 1;
+    size_t i = 0, j = 0;
+    while (i < a.size() || j < b.size()) {
+        auto part = [](const std::string& s, size_t& k) {
+            const size_t st = k;
+            while (k < s.size() && s[k] != '.') ++k;
+            std::string p = s.substr(st, k - st);
+            if (k < s.size()) ++k;
+            return p;
+        };
+        const std::string pa = part(a, i), pb = part(b, j);
+        const size_t da = pa.find_first_not_of("0123456789"), db = pb.find_first_not_of("0123456789");
+        const std::string na = pa.substr(0, da), nb = pb.substr(0, db);   // leading digits
+        const unsigned long long xa = na.empty() ? 0 : std::strtoull(na.c_str(), nullptr, 10), xb = nb.empty() ? 0 : std::strtoull(nb.c_str(), nullptr, 10);
+        if (xa != xb) return xa < xb ? -1 : 1;
+        const std::string ra = da == std::string::npos ? "" : pa.substr(da), rb = db == std::string::npos ? "" : pb.substr(db);
+        if (ra != rb) return ra.empty() ? 1 : rb.empty() ? -1 : (ra < rb ? -1 : 1);   // "1.2-beta" before "1.2"
+    }
+    return 0;
+}
+
 inline bool fenvReadManifest(const std::string& path, FenvManifest& m, std::vector<uint8_t>* thumb = nullptr) {
     mz_zip_archive z = {};
     if (!mz_zip_reader_init_file(&z, path.c_str(), 0)) return false;
@@ -540,7 +577,7 @@ inline bool fenvExtract(const std::string& path, const std::string& cacheRoot, F
                 std::string why;
                 try {
                     std::vector<uint8_t> packed = fenv_detail::readMember(z, name.c_str(), fenv_detail::kExtractBudget - written), raw;
-                    ok = !packed.empty() && fenvLzmaDecompress(packed.data(), packed.size(), raw, why);
+                    ok = !packed.empty() && fenvLzmaDecompress(packed.data(), packed.size(), raw, why, fenv_detail::kExtractBudget - written);
                     packed = std::vector<uint8_t>();
                     if (ok && raw.size() > fenv_detail::kExtractBudget - written) { ok = false; why = "larger than any environment"; }
                     if (ok) {

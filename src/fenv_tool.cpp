@@ -1,12 +1,13 @@
 // fenv-tool — convert homes and models into Frame environments (.fenv).
 //
-//   fenv-tool pack out.fenv [--name NAME] [--edits edits.json] [--thumb thumb.png] [--keep-apks] [--fast] [--trim] <input>...
+//   fenv-tool pack out.fenv [--name NAME] [--release 1.0] [--edits edits.json] [--thumb thumb.png] [--keep-apks] [--fast] [--trim] <input>...
 //       --fast: pack in parallel chunks (several times quicker, ~3% bigger; see fenv_lzma.h)
 //       --trim: leave out what can't be seen from anywhere you can be, and don't draw the backs nobody sees
 //       (visibility_bake.h; pack, convert, upgrade). Never on its own: it's asked for. (--no-optimize: accepted, the default.)
 //       inputs: a home APK (HSL, Clay .opa, glTF .ovrscene), a footprint + its vista, models (.glb .gltf .fbx
 //       .obj). Every home is baked (scene.bin: opens several times faster; a Clay / glTF home's animation goes in as
 //       data, anim_bake.h). --keep-apks stores the source APKs as well.
+//   fenv-tool release file.fenv [1.2]        the environment's own version, shown or set
 //   fenv-tool info <file.fenv | file.fbundle>   a bundle: its environments, their names and sizes
 //   fenv-tool bundle out.fbundle [--name NAME] file.fenv...   several environments in one file, to share or install
 //                                            together (fenv_bundle.h); each stays its own environment
@@ -520,7 +521,7 @@ int main(int argc, char** argv) {
         return rc;
     }
     if (argc >= 4 && !std::strcmp(argv[1], "pack")) {
-        std::string name, edits, thumb;
+        std::string name, edits, thumb, release;
         bool keep = false;
         std::vector<std::string> inputs;
         for (int i = 3; i < argc; ++i) {
@@ -528,6 +529,7 @@ int main(int argc, char** argv) {
             if (a == "--name" && i + 1 < argc) name = argv[++i];
             else if (a == "--edits" && i + 1 < argc) edits = argv[++i];
             else if (a == "--thumb" && i + 1 < argc) thumb = argv[++i];
+            else if (a == "--release" && i + 1 < argc) release = argv[++i];
             else if (a == "--keep-apks") keep = true;
             else if (a == "--fast") g_packing = FenvPacking::Fast;
             else if (a == "--trim") g_optimize = true;
@@ -535,7 +537,13 @@ int main(int argc, char** argv) {
             else inputs.push_back(a);
         }
         if (inputs.empty()) { std::fprintf(stderr, "fenv-tool pack: no inputs\n"); return 2; }
-        return pack(argv[2], inputs, name, edits, thumb, keep);
+        const int rc = pack(argv[2], inputs, name, edits, thumb, keep);
+        if (rc == 0 && !release.empty()) {
+            FenvManifest m;
+            std::string err;
+            if (fenvReadManifest(argv[2], m)) { m.release = fenvReleaseClean(release); if (!fenvRewriteManifest(argv[2], m, err)) { std::fprintf(stderr, "fenv-tool pack: %s\n", err.c_str()); return 1; } }
+        }
+        return rc;
     }
     if (argc >= 4 && !std::strcmp(argv[1], "convert")) {
         int failed = 0;
@@ -552,6 +560,16 @@ int main(int argc, char** argv) {
             failed += pack((fs::u8path(argv[2]) / fs::u8path(base + ".fenv")).u8string(), group, "", "", "", false) != 0;
         }
         return failed ? 1 : 0;
+    }
+    if (argc >= 3 && !std::strcmp(argv[1], "release")) {   // an environment's own version, shown or set ("" clears it)
+        FenvManifest m;
+        if (!fenvReadManifest(argv[2], m)) { std::fprintf(stderr, "fenv-tool release: not a .fenv: %s\n", argv[2]); return 1; }
+        if (argc == 3) { std::printf("%s\n", m.release.empty() ? "(none)" : m.release.c_str()); return 0; }
+        m.release = fenvReleaseClean(argv[3]);
+        std::string err;
+        if (!fenvRewriteManifest(argv[2], m, err)) { std::fprintf(stderr, "fenv-tool release: %s\n", err.c_str()); return 1; }
+        std::printf("%s: release %s\n", argv[2], m.release.empty() ? "(none)" : m.release.c_str());
+        return 0;
     }
     if (argc >= 3 && !std::strcmp(argv[1], "settings")) {   // shown, or set from JSON ("{}" / --clear: none)
         if (argc == 3) { const WorldSettings w = worldSettingsFor(argv[2]); std::printf("%s\n", w.toJson().c_str()); return 0; }
@@ -584,7 +602,8 @@ int main(int argc, char** argv) {
     }
 #endif
     std::fprintf(stderr,
-                 "usage:\n  fenv-tool pack out.fenv [--name NAME] [--edits edits.json] [--thumb thumb.png] [--keep-apks] [--fast] [--trim] <home.apk|vista.apk|model>...\n"
+                 "usage:\n  fenv-tool pack out.fenv [--name NAME] [--release 1.0] [--edits edits.json] [--thumb thumb.png] [--keep-apks] [--fast] [--trim] <home.apk|vista.apk|model>...\n"
+                 "  fenv-tool release file.fenv [1.2]   the environment's own version, shown or set (\"\" clears it)\n"
                  "  fenv-tool info <file.fenv | file.fbundle>\n"
                  "  fenv-tool bundle out.fbundle [--name NAME] file.fenv...   several environments in one file\n"
                  "  fenv-tool unbundle file.fbundle outdir   its environments as .fenv files\n"

@@ -2488,9 +2488,11 @@ private:
                                                        //  spacestation's 25 vehicle bones never loaded -> ships frozen)
         uint32_t nIds = c.u32();   for (uint32_t i=0;i<nIds  && c.ok;++i) c.u64();   // jointIds  (skip)
         uint32_t nNm  = c.u32();   for (uint32_t i=0;i<nNm   && c.ok;++i) c.str();   // jointNames(skip)
-        uint32_t nPar = c.u32();   parents.resize(nPar); for (uint32_t i=0;i<nPar && c.ok;++i) parents[i]=c.i32();
+        uint32_t nPar = c.u32();   if (nPar > 65536) return false;   // (a made-up count: no huge allocation)
+        parents.resize(nPar); for (uint32_t i=0;i<nPar && c.ok;++i) parents[i]=c.i32();
         uint32_t nPose= c.u32();
         if (!c.ok || nPose != nPar || nPose == 0) return false;
+        for (int p : parents) if (p < -1 || p >= (int)nPar) return false;   // (each parent a joint, or none)
         bindLocal.resize((size_t)nPose*16);
         for (uint32_t j=0;j<nPose && c.ok;++j) {
             float T[3]={c.f32(),c.f32(),c.f32()};

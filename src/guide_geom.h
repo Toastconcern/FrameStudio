@@ -83,14 +83,27 @@ inline void vignette(std::vector<GuideVertex>& o, P eye, P f, P u, P w, float in
     }
 }
 
-// A chevron (an arrowhead ">") pointing along f in the plane of f and s, its tip at `tip`.
+// A chevron (an arrowhead ">") pointing along f in the plane of f and s, its tip at `tip`: one solid V, its two arms
+// mitred into a single sharp point (not two strokes that cross), with a thin soft fringe on its edges. size: how far
+// each arm reaches back (and out); thick: the arms' width.
 inline void chevron(std::vector<GuideVertex>& o, P tip, P f, P s, float size, float thick, C col) {
+    f = norm(f); s = norm(s - f * dot(s, f));
     const C clear = alpha(col, 0);
+    const float fr = thick * 0.3f;                       // the fringe, past the solid edge
+    const float k = 1.41421356f;                         // (arms at 45 degrees: the mitre is thick * sqrt 2 back)
+    const P inner = tip - f * (thick * k);               // the notch, where the arms' inner edges meet
+    const P outerTip = tip + f * (fr * k), innerFr = inner - f * (fr * k);
     for (float side : {-1.0f, 1.0f}) {
-        const P a = tip, b = tip - f * size + s * (side * size);
-        const P across = norm(cross(cross(f, s), b - a)) * (thick * 0.5f);   // in the plane, across the stroke
-        quad(o, a - across, clear, b - across, clear, b, col, a, col);
-        quad(o, a, col, b, col, b + across, clear, a + across, clear);
+        const P d = norm(f * -1.0f + s * side);          // along the arm, away from the tip
+        const P in = norm(f * -1.0f - s * side);         // across the arm, toward its inner edge
+        const float L = size * k;
+        const P a0 = tip + d * L, a1 = a0 + in * thick;  // the arm's end: outer and inner corner (square cut)
+        // the solid arm: tip, end, notch
+        quad(o, tip, col, a0, col, a1, col, inner, col);
+        // fringes: outside the outer edge, inside the inner edge, and past the square end
+        quad(o, outerTip, clear, a0 - in * fr, clear, a0, col, tip, col);
+        quad(o, inner, col, a1, col, a1 + in * fr, clear, innerFr, clear);
+        quad(o, a0, col, a0 + d * fr, clear, a1 + d * fr, clear, a1, col);
     }
 }
 
@@ -117,6 +130,46 @@ inline void ribbon(std::vector<GuideVertex>& o, const std::vector<P>& pts, P eye
     }
 }
 
+// A crisp camera-facing ribbon: solid across most of its width, with a thin soft fringe each side (anti-aliased,
+// not blurred). width(s, u) is the half width; colour(s, u) as ribbon's.
+template <typename W, typename K>
+inline void ribbonCrisp(std::vector<GuideVertex>& o, const std::vector<P>& pts, P eye, W width, K colour, float fringe = 0.35f) {
+    if (pts.size() < 2) return;
+    std::vector<float> s(pts.size(), 0);
+    for (size_t i = 1; i < pts.size(); ++i) s[i] = s[i - 1] + std::sqrt(dot(pts[i] - pts[i - 1], pts[i] - pts[i - 1]));
+    const float len = std::max(s.back(), 1e-4f);
+    P pv[4] = {};
+    C prevC{};
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const P t = norm(pts[std::min(i + 1, pts.size() - 1)] - pts[i > 0 ? i - 1 : 0]);
+        const P side = norm(cross(t, eye - pts[i])) * width(s[i], s[i] / len);
+        const C c = colour(s[i], s[i] / len);
+        const P v[4] = {pts[i] - side, pts[i] - side * (1 - fringe), pts[i] + side * (1 - fringe), pts[i] + side};
+        if (i > 0) {
+            quad(o, pv[0], alpha(prevC, 0), v[0], alpha(c, 0), v[1], c, pv[1], prevC);
+            quad(o, pv[1], prevC, v[1], c, v[2], c, pv[2], prevC);
+            quad(o, pv[2], prevC, v[2], c, v[3], alpha(c, 0), pv[3], alpha(prevC, 0));
+        }
+        for (int k = 0; k < 4; ++k) pv[k] = v[k];
+        prevC = c;
+    }
+}
+
+// A smooth curve through the points (Catmull-Rom, `sub` pieces between each two).
+inline std::vector<P> smoothCurve(const std::vector<P>& in, int sub = 8) {
+    if (in.size() < 3) return in;
+    std::vector<P> out;
+    for (size_t i = 0; i + 1 < in.size(); ++i) {
+        const P p0 = in[i > 0 ? i - 1 : 0], p1 = in[i], p2 = in[i + 1], p3 = in[std::min(i + 2, in.size() - 1)];
+        for (int k = 0; k < sub; ++k) {
+            const float t = float(k) / sub, t2 = t * t, t3 = t2 * t;
+            out.push_back((p1 * 2.0f + (p2 - p0) * t + (p0 * 2.0f - p1 * 5.0f + p2 * 4.0f - p3) * t2 + (p1 * 3.0f - p0 - p2 * 3.0f + p3) * t3) * 0.5f);
+        }
+    }
+    out.push_back(in.back());
+    return out;
+}
+
 // The points resampled every `step` metres (dashes need even spacing; the arc's own points are 7 m/s x 30 ms).
 inline std::vector<P> resample(const std::vector<P>& in, float step) {
     std::vector<P> out;
@@ -141,34 +194,27 @@ inline std::vector<P> resample(const std::vector<P>& in, float step) {
 inline void buildGuide(const LocoGuide& g, const float eye[3], float t, std::vector<GuideVertex>& out) {
     using namespace guide;
     const P E{eye[0], eye[1], eye[2]};
-    const C cyan{0.30f, 0.78f, 1.00f, 1}, ice{0.86f, 0.97f, 1.00f, 1}, red{1.00f, 0.32f, 0.26f, 1}, gold{1.00f, 0.78f, 0.42f, 1};
+    const C red{1.00f, 0.32f, 0.26f, 1}, gold{1.00f, 0.78f, 0.42f, 1};
     const float appear = smooth(0.0f, 0.12f, g.aimTime);
     const float pulse = 0.5f + 0.5f * std::sin(t * 6.2831853f * 1.1f);   // ~1 Hz: alive, not flashing
 
-    // Seats near you: a faint ring on the seat, a backrest arc behind it and a chevron the way it faces;
-    // bright and breathing while pointed at.
+    // Seats near you: small and low, lying flat on the cushion, so they're there when you look for them and out
+    // of the way when you don't: a thin ring the size of a coaster with a little arrow inside it the way the seat
+    // faces. Far ones fade (s.near); pointed at, it brightens, grows a touch and a small "here" arrow floats over it.
     for (const LocoGuide::Seat& s : g.seats) {
-        const P c{s.pos[0], s.pos[1] + 0.08f, s.pos[2]};   // a little over the seat point: cushions sit above it
+        const P c{s.pos[0], s.pos[1] + 0.06f, s.pos[2]};   // a little over the seat point: cushions sit above it
         const P f{-std::sin(s.yaw), 0, -std::cos(s.yaw)}, r{std::cos(s.yaw), 0, -std::sin(s.yaw)}, up{0, 1, 0};
-        constexpr float kSize = 0.6f;                      // small: a hint on the seat, not furniture of its own
-        const float k = s.hot ? 0.8f + 0.2f * pulse : 0.38f * s.near, grow = (s.hot ? 1.0f + 0.05f * pulse : 1.0f) * kSize;
-        const C col = alpha(s.hot ? mix(gold, C{1, 0.95f, 0.85f, 1}, 0.3f) : gold, k);
-        ring(out, c, r, f, 0.20f * grow, 0.235f * grow, col);
-        if (s.hot) disc(out, c, r, f, 0.20f * grow, alpha(gold, 0.16f), alpha(gold, 0.05f));
-        // the backrest: an upright arc behind the seat, so it reads as a chair from any side
-        std::vector<P> back;
-        for (int i = 0; i <= 16; ++i) {
-            const float a = -1.1f + 2.2f * i / 16;
-            back.push_back(c - f * (0.235f * grow * std::cos(a)) + r * (0.235f * grow * std::sin(a)) + up * (0.20f * grow * std::cos(a * 0.9f)));
-        }
-        ribbon(out, back, E, [](float, float) { return 0.012f; }, [&](float, float) { return col; });
-        chevron(out, c + f * (0.34f * grow), f, r, 0.07f * grow, 0.022f * grow, col);
-        // and a "here" chevron floating over it, above chair backs, so it shows from behind the furniture too;
-        // pointed at, it bobs gently (the marker moves, never your view)
-        if (s.hot) {                                       // (only while pointed at: close by, the seat's ring says enough)
-            const P over = c + up * (0.45f + 0.03f * pulse);
+        const float grow = s.hot ? 1.15f + 0.04f * pulse : 1.0f;
+        const float k = s.hot ? 0.85f + 0.15f * pulse : 0.45f * s.near;
+        if (k < 0.01f) continue;
+        const C col = alpha(s.hot ? mix(gold, C{1, 0.96f, 0.9f, 1}, 0.35f) : gold, k);
+        const float R = 0.085f * grow;
+        ring(out, c, r, f, R - 0.007f, R + 0.007f, col, 48);
+        chevron(out, c + f * (0.035f * grow), f, r, 0.03f * grow, 0.011f * grow, col);
+        if (s.hot) {                                        // a "here" arrow pointing down at it, above chair backs
+            const P over = c + up * (0.42f + 0.025f * pulse);
             const P across = norm(cross(up, E - over));
-            chevron(out, over, up * -1.0f, across, 0.06f, 0.02f, col);
+            chevron(out, over, up * -1.0f, across, 0.035f, 0.012f, col);
         }
     }
 
@@ -187,39 +233,55 @@ inline void buildGuide(const LocoGuide& g, const float eye[3], float t, std::vec
     if (!g.aiming || g.arc.size() < 6) return;
     std::vector<P> raw;
     for (size_t i = 0; i + 2 < g.arc.size(); i += 3) raw.push_back({g.arc[i], g.arc[i + 1], g.arc[i + 2]});
-    const std::vector<P> pts = resample(raw, 0.03f);
-    const C tip = g.seat ? gold : ice;
-    // The arc: a soft glow under a bright core, both transparent at the hand (so it grows out of the controller
-    // rather than starting in your face) and, when it lands, dashes flowing toward the target. Aimed nowhere it is
-    // dim red and still.
+    const std::vector<P> pts = resample(smoothCurve(raw), 0.012f);
+    // Styled as the app spots' outlines: a clean white line, no glow, with soft pale-aqua glints running along it,
+    // each fading into the white at both ends. Aimed nowhere: dim red and still.
+    const C white{0.92f, 0.95f, 0.95f, 1}, glint{0.62f, 0.93f, 0.95f, 1};
+    const C tip = g.seat ? gold : white;
+    auto glintAt = [](float x, float len) {   // x: distance behind a glint's front; 0 outside it, 1 in its middle
+        if (x < 0 || x > len) return 0.0f;
+        const float v = 1.0f - std::fabs(2.0f * x / len - 1.0f);
+        return v * v * (3.0f - 2.0f * v);
+    };
     auto core = [&](float s, float u) {
         const float hand = smooth(0.0f, 0.35f, s);
         if (!g.valid) return alpha(red, 0.55f * hand * appear * (1 - 0.6f * smooth(0.7f, 1.0f, u)));
-        const float d = 0.5f + 0.5f * std::cos(6.2831853f * (s - t * 1.4f) / 0.22f);   // a dash every 22 cm, 1.4 m/s
-        const float dash = 0.4f + 0.6f * smooth(0.25f, 0.75f, d);
-        return alpha(mix(cyan, tip, smooth(0.2f, 1.0f, u)), 0.95f * hand * dash * appear);
+        // a glint every 70 cm, flowing toward the landing at 1.1 m/s, 30 cm long
+        float x = std::fmod(t * 1.1f - s, 0.7f); if (x < 0) x += 0.7f;
+        const C base = mix(white, tip, smooth(0.6f, 1.0f, u));
+        return alpha(mix(base, glint, 0.8f * glintAt(x, 0.3f)), 0.92f * hand * appear);
     };
-    ribbon(out, pts, E, [](float, float u) { return 0.030f + 0.012f * u; },
-           [&](float s, float u) { const C c = core(s, u); return alpha(c, 0.28f); });
-    ribbon(out, pts, E, [](float, float u) { return 0.009f + 0.004f * u; }, core);
+    ribbonCrisp(out, pts, E, [](float, float u) { return 0.0045f + 0.002f * u; }, core);
     if (!g.valid) return;
 
-    // The landing marker, flat on the surface: a pulsing ring, a faint disc, a ripple spreading out every second,
-    // and a chevron pointing the way you're going.
+    // The landing marker, flat on the surface: a thin white ring with two pale-aqua glints running round it opposite
+    // each other (fading in and out), and a white chevron pointing the way you're going. No glow, no ripples.
     const P n = norm(P{g.normal[0], g.normal[1], g.normal[2]});
     const P c = P{g.target[0], g.target[1], g.target[2]} + n * 0.012f;
     P u, w;
     basis(n, u, w);
-    const float R = 0.26f * (1.0f + 0.035f * pulse);
-    ring(out, c, u, w, R - 0.022f, R + 0.022f, alpha(tip, 0.9f * appear));
-    disc(out, c, u, w, R - 0.02f, alpha(tip, 0.20f * appear), alpha(cyan, 0.08f * appear));
-    const float ph = std::fmod(t, 1.0f);
-    ring(out, c, u, w, R + 0.1f * ph - 0.012f, R + 0.1f * ph + 0.012f, alpha(tip, 0.5f * (1 - ph) * appear));
+    const float R = 0.26f, th = 0.008f, fr = 0.004f;   // half thickness, and its soft fringe each side
+    const int segs = 160;
+    const float per = 6.2831853f * R, len = per * 0.2f, spin = std::fmod(t / (4.2f + 1.0f * per), 1.0f);
+    for (int i = 0; i < segs; ++i) {
+        const float a0 = 6.2831853f * i / segs, a1 = 6.2831853f * (i + 1) / segs;
+        auto colAt = [&](float a) {
+            const float d = a / 6.2831853f * per;
+            float best = 0;
+            for (int k = 0; k < 2; ++k) { float b = std::fmod((spin + 0.5f * k) * per - d, per); if (b < 0) b += per; best = std::max(best, glintAt(b, len)); }
+            return alpha(mix(tip, glint, 0.8f * best), 0.92f * appear);
+        };
+        const C c0 = colAt(a0), c1 = colAt(a1);
+        const P d0 = u * std::cos(a0) + w * std::sin(a0), d1 = u * std::cos(a1) + w * std::sin(a1);
+        quad(out, c + d0 * (R - th - fr), alpha(c0, 0), c + d1 * (R - th - fr), alpha(c1, 0), c + d1 * (R - th), c1, c + d0 * (R - th), c0);
+        quad(out, c + d0 * (R - th), c0, c + d1 * (R - th), c1, c + d1 * (R + th), c1, c + d0 * (R + th), c0);
+        quad(out, c + d0 * (R + th), c0, c + d1 * (R + th), c1, c + d1 * (R + th + fr), alpha(c1, 0), c + d0 * (R + th + fr), alpha(c0, 0));
+    }
     // which way: from the hand toward the target, along the surface
     P f = P{g.target[0], g.target[1], g.target[2]} - raw.front();
     f = f - n * dot(f, n);
     if (dot(f, f) > 1e-6f) {
         f = norm(f);
-        chevron(out, c + f * (R - 0.06f), f, cross(n, f), 0.08f, 0.026f, alpha(tip, 0.85f * appear));
+        chevron(out, c + f * (R - 0.06f), f, cross(n, f), 0.07f, 0.018f, alpha(tip, 0.9f * appear));
     }
 }

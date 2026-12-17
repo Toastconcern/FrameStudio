@@ -213,4 +213,6 @@ std::string saveFile(const std::string& title, const std::string& suggestedName,
     return narrow(buf.data());
 }
 
+void registerDesktop() {}
+
 }  // namespace platform

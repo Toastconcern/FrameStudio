@@ -158,14 +158,6 @@ public:
     bool ray(const V& o, const V& d, float maxT, const V& up, bool anyAngle, float& tHit, V& nHit, bool* standableOut = nullptr) const {
         bool hit = false;
         tHit = maxT;
-        auto test = [&](uint32_t id) {
-            const Tri& t = tris_[id];
-            const V facing = dot(t.n, d) < 0 ? t.n : -t.n;   // the side the ray comes from
-            const bool ok = standable(t.floorUp, facing, up, anyAngle);
-            if (!ok && !standableOut) return;
-            float th;
-            if (rayTri(o, d, t, th) && th >= 0 && th <= tHit) { tHit = th; nHit = facing; hit = true; if (standableOut) *standableOut = ok; }
-        };
         ++gen_;
         const float step = kCell * 0.5f;
         for (float s = 0; s <= maxT + step; s += step) {
@@ -174,23 +166,44 @@ public:
             for (int x = cx - 1; x <= cx + 1; ++x) for (int y = cy - 1; y <= cy + 1; ++y) for (int z = cz - 1; z <= cz + 1; ++z) {
                 auto it = grid_.find(key(x, y, z));
                 if (it == grid_.end()) continue;
-                for (uint32_t id : it->second) if (stamp_[id] != gen_) { stamp_[id] = gen_; test(id); }
+                for (uint32_t id : it->second) if (stamp_[id] != gen_) { stamp_[id] = gen_; hit |= rayTriTest(id, o, d, up, anyAngle, tHit, nHit, standableOut); }
             }
             if (s > tHit) break;
         }
-        for (uint32_t id : big_) test(id);
-        for (const Ball& b : balls_) {
-            const V oc = o - b.c;
-            const float bq = dot(oc, d), cq = dot(oc, oc) - b.r * b.r, disc = bq * bq - cq;
-            if (disc < 0) continue;
-            const float th = -bq - std::sqrt(disc);
-            if (th < 0 || th > tHit) continue;
-            const V n = norm(o + d * th - b.c);
-            const bool ok = standable(b.floorUp, n, up, anyAngle);
-            if (!ok && !standableOut) continue;
-            tHit = th; nHit = n; hit = true;
-            if (standableOut) *standableOut = ok;
+        for (uint32_t id : big_) hit |= rayTriTest(id, o, d, up, anyAngle, tHit, nHit, standableOut);
+        hit |= rayBalls(o, d, up, anyAngle, tHit, nHit, standableOut);
+        return hit;
+    }
+
+    // The surfaces whose bounds meet the box lo..hi, for many short rays in one small place (a thrown thing's
+    // corners, every step of a frame): gather them once, then rayAmong. False when the box is too big to be worth
+    // it (use ray).
+    bool gather(const V& lo, const V& hi, std::vector<uint32_t>& out) const {
+        out.clear();
+        const int x0 = cell(lo.x), x1 = cell(hi.x), y0 = cell(lo.y), y1 = cell(hi.y), z0 = cell(lo.z), z1 = cell(hi.z);
+        if (static_cast<int64_t>(x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 64) return false;
+        auto meets = [&](uint32_t id) {
+            const Tri& t = tris_[id];
+            return std::max({t.a.x, t.b.x, t.c.x}) >= lo.x && std::min({t.a.x, t.b.x, t.c.x}) <= hi.x &&
+                   std::max({t.a.y, t.b.y, t.c.y}) >= lo.y && std::min({t.a.y, t.b.y, t.c.y}) <= hi.y &&
+                   std::max({t.a.z, t.b.z, t.c.z}) >= lo.z && std::min({t.a.z, t.b.z, t.c.z}) <= hi.z;
+        };
+        ++gen_;
+        for (int x = x0; x <= x1; ++x) for (int y = y0; y <= y1; ++y) for (int z = z0; z <= z1; ++z) {
+            auto it = grid_.find(key(x, y, z));
+            if (it == grid_.end()) continue;
+            for (uint32_t id : it->second) if (stamp_[id] != gen_) { stamp_[id] = gen_; if (meets(id)) out.push_back(id); }
         }
+        for (uint32_t id : big_) if (meets(id)) out.push_back(id);
+        return true;
+    }
+    // ray, against what gather found (a ray that stays inside its box sees exactly what ray would).
+    bool rayAmong(const std::vector<uint32_t>& ids, const V& o, const V& d, float maxT, const V& up, bool anyAngle, float& tHit, V& nHit,
+                  bool* standableOut = nullptr) const {
+        bool hit = false;
+        tHit = maxT;
+        for (uint32_t id : ids) hit |= rayTriTest(id, o, d, up, anyAngle, tHit, nHit, standableOut);
+        hit |= rayBalls(o, d, up, anyAngle, tHit, nHit, standableOut);
         return hit;
     }
 
@@ -232,6 +245,33 @@ private:
     mutable std::vector<uint32_t> stamp_;
     mutable uint32_t gen_ = 0;
 
+    bool rayTriTest(uint32_t id, const V& o, const V& d, const V& up, bool anyAngle, float& tHit, V& nHit, bool* standableOut) const {
+        const Tri& t = tris_[id];
+        const V facing = dot(t.n, d) < 0 ? t.n : -t.n;   // the side the ray comes from
+        const bool ok = standable(t.floorUp, facing, up, anyAngle);
+        if (!ok && !standableOut) return false;
+        float th;
+        if (!rayTri(o, d, t, th) || th < 0 || th > tHit) return false;
+        tHit = th; nHit = facing;
+        if (standableOut) *standableOut = ok;
+        return true;
+    }
+    bool rayBalls(const V& o, const V& d, const V& up, bool anyAngle, float& tHit, V& nHit, bool* standableOut) const {
+        bool hit = false;
+        for (const Ball& b : balls_) {
+            const V oc = o - b.c;
+            const float bq = dot(oc, d), cq = dot(oc, oc) - b.r * b.r, disc = bq * bq - cq;
+            if (disc < 0) continue;
+            const float th = -bq - std::sqrt(disc);
+            if (th < 0 || th > tHit) continue;
+            const V n = norm(o + d * th - b.c);
+            const bool ok = standable(b.floorUp, n, up, anyAngle);
+            if (!ok && !standableOut) continue;
+            tHit = th; nHit = n; hit = true;
+            if (standableOut) *standableOut = ok;
+        }
+        return hit;
+    }
     // (clamped, NaN as 0: a damaged file's 1e30 or NaN vertex must not overflow the ints the cell loops count in)
     static int cell(float v) {
         const float c = std::floor(v / kCell);

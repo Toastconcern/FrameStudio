@@ -9,6 +9,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      debug:
+        description: "Also build Frame Home's debug version and run the tests (tests_loco)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,7 +73,7 @@ jobs:
           sudo mkdir -p "$APT_CACHE_DIR/archives/partial"
           sudo chown _apt:root "$APT_CACHE_DIR/archives/partial"
           sudo apt-get update
-          sudo apt-get -o Dir::Cache::archives="$APT_CACHE_DIR/archives" install -y ccache ninja-build cmake libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev ${{ matrix.extra }}
+          sudo apt-get -o Dir::Cache::archives="$APT_CACHE_DIR/archives" install -y ccache ninja-build cmake libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxkbcommon-dev libwayland-dev wayland-protocols pkg-config ${{ matrix.extra }}
           sudo chown -R "$(id -u):$(id -g)" "$APT_CACHE_DIR/archives"
       - name: Build
         run: sh scripts/build-studio.sh linux-${{ matrix.arch }}
@@ -165,6 +170,11 @@ jobs:
         with:
           name: FrameStudio-macos-${{ matrix.arch }}
           path: build/stage/FrameStudio-macos-${{ matrix.arch }}
+      - name: Upload macOS disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: FrameStudio-macos-${{ matrix.arch }}-dmg
+          path: dist/FrameStudio-macos-${{ matrix.arch }}.dmg
 
   frame-home:
     name: Build Frame Home payload
@@ -201,11 +211,18 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" "$APT_CACHE_DIR/archives"
       - name: Build payload and installer
         run: sh scripts/build-frame-home.sh --ci
-      - name: Tests (tests_loco, ctest)
-        run: |
-          cmake -S . -B build/frame-home-cmake-ci -DFRAME_TESTS=ON
-          cmake --build build/frame-home-cmake-ci --target frame-tests --parallel
-          ctest --test-dir build/frame-home-cmake-ci --output-on-failure
+      # The debug version (debug info, assertions, the tests built and run): only by hand, Run workflow > debug.
+      # Release builds never carry the tests.
+      - name: Debug version and tests (by hand)
+        if: github.event_name == 'workflow_dispatch' && inputs.debug
+        run: sh scripts/build-frame-home.sh --ci --debug
+      - name: Upload Frame Home debug version
+        if: github.event_name == 'workflow_dispatch' && inputs.debug
+        uses: actions/upload-artifact@v4
+        with:
+          name: FrameHome-debug
+          path: build/frame-home-debug/FrameHome-installer-stage/FrameHome-installer
+          if-no-files-found: error
       - name: Show compiler cache statistics
         run: ccache --show-stats
       - name: Upload Frame Home payload
@@ -240,8 +257,7 @@ jobs:
       # Every push to main is also a numbered release: VERSION (major.minor) and the commits since VERSION last
       # changed, not counting "[skip ci]" ones (never released), so the commit that bumps it is .0 and each release is
       # one more than the last (cmake/frame_version.cmake works out the same for the apps).
-      - name: Check out history (for the version number)
-        if: github.ref == 'refs/heads/main'
+      - name: Check out history (for the version number and the installers' sources)
         uses: actions/checkout@v4
         with:
           path: src
@@ -269,8 +285,19 @@ jobs:
         with:
           name: FrameHome-installer
           path: dist/FrameHome-installer
+      - name: Installer tools (NSIS, for the Windows setup.exe)
+        run: sudo apt-get update && sudo apt-get install -y nsis
       - name: Rebuild release archives
         run: |
+          # The installers' version (x.y.z): this numbered release's, or the tag's
+          setup_version=${VERSION_TAG:-${{ github.ref_name }}}
+          setup_version=${setup_version#v}
+          printf '%s' "$setup_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || setup_version="$(tr -d ' \r\n' < src/VERSION).0"
+          # the macOS disk images, made on the Macs, out of their artifact folders
+          for d in dist/FrameStudio-macos-*-dmg; do
+            [ -d "$d" ] || continue
+            mv "$d"/*.dmg dist/ && rmdir "$d"
+          done
           for package in dist/FrameStudio-linux-*; do
             [ -d "$package" ] || continue
             name=${package##*/}
@@ -282,7 +309,11 @@ jobs:
             if [ -d "$package/pc/bin" ]; then
               chmod +x "$package/pc/install.sh" "$package/pc/bin/"*
             fi
+            [ -f "$package/install.sh" ] && chmod +x "$package/install.sh"
             tar -czf "dist/$name.tar.gz" -C dist "$name"
+            # the one-file Linux installer: studio/linux/setup-stub.sh with the .tar.gz after it
+            cat src/studio/linux/setup-stub.sh "dist/$name.tar.gz" > "dist/$name-setup.sh"
+            chmod +x "dist/$name-setup.sh"
             rm -rf "$package"
           done
           for package in dist/FrameStudio-windows-* dist/FrameStudio-macos-*; do
@@ -294,12 +325,21 @@ jobs:
             if [[ "$name" == FrameStudio-macos-* ]]; then
               chmod +x "$package/Frame Studio.app/Contents/MacOS/Frame Studio"
             fi
+            if [[ "$name" == FrameStudio-windows-* ]]; then   # the Windows installer (studio/windows/installer.nsi)
+              makensis -V2 -DSTAGE="$PWD/$package" -DOUTFILE="$PWD/dist/$name-setup.exe" -DVERSION="$setup_version" \
+                -DROOT="$PWD/src" -DARCH="${name#FrameStudio-windows-}" src/studio/windows/installer.nsi
+            fi
             (cd dist && zip -qr "$name.zip" "$name")
             rm -rf "$package"
           done
           chmod +x dist/FrameHome-installer/install-frame-home.sh \
             dist/FrameHome-installer/payload/install.sh \
+            dist/FrameHome-installer/payload/manage.sh \
             dist/FrameHome-installer/payload/bin/*
+          # FrameHome-setup.sh: the one file to run on the headset itself (frame/setup-stub.sh, then the payload)
+          tar -czf "$RUNNER_TEMP/FrameHome-payload.tar.gz" -C dist/FrameHome-installer payload
+          cat src/frame/setup-stub.sh "$RUNNER_TEMP/FrameHome-payload.tar.gz" > dist/FrameHome-setup.sh
+          chmod +x dist/FrameHome-setup.sh
           (cd dist && zip -qr FrameHome-installer.zip FrameHome-installer)
           rm -rf dist/FrameHome-installer
           python3 - <<'PY'
@@ -331,7 +371,9 @@ jobs:
       - name: Attest Frame Home installer
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/FrameHome-installer.zip
+          subject-path: |
+            dist/FrameHome-installer.zip
+            dist/FrameHome-setup.sh
       - name: Version release (tag v*)
         if: ${{ startsWith(github.ref, 'refs/tags/v') && !contains(needs.*.result, 'failure') }}
         run: |

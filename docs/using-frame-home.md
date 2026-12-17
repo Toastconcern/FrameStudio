@@ -3,16 +3,20 @@
 Once Frame Home is installed (see [install-frame-home.md](install-frame-home.md)), your home is the Steam Frame's
 environment. It shows when no game is running, behind the Steam menu, and while games load.
 
-## Frame Home shell
+## Spatial workspace preview
 
-The `frame-shell` branch adds an Apps tab for installed Steam titles and Brave when its Flatpak is present.
-On Gamescope, Frame Home starts on Apps and asks SteamVR to show its workspace when the dashboard opens.
-The Environments, Settings, and Debug tabs are still available from the same workspace. SteamVR continues
-to provide tracking, display composition, and its system controls.
+The `frame-shell` branch includes a development workspace with world-space app and environment controls.
+It is activated only when running `frame-switcher --spatial-preview` instead of the regular switcher.
+The close button dismisses its window, taskbar, and launcher. On a device running the preview, SSH command
+`~/frame-home/bin/frame-switcher --show-shell` reopens it.
+
+The preview uses ordinary OpenVR overlays. Valve's native taskbar, system button, and protected controls
+remain owned by SteamVR.
 
 ## The Environments panel
 
-Frame Home adds a panel called **Environments** to the Steam menu. It starts with SteamVR on its own.
+In the dashboard edition, Frame Home adds an **Environments** panel to the Steam menu. On Frame Shell,
+choose **Worlds** from the spatial taskbar for the same world controls.
 
 1. Open the Steam menu.
 2. Choose **Environments** in the menu's bar.

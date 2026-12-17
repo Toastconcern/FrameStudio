@@ -251,4 +251,142 @@ std::string saveFile(const std::string& title, const std::string& suggestedName,
     return path;
 }
 
+#ifdef __APPLE__
+void registerDesktop() {}
+#else
+namespace {
+
+std::string readAll(const fs::path& p) {
+    std::string out;
+    if (FILE* f = std::fopen(p.c_str(), "rb")) {
+        char buf[65536];
+        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) out.append(buf, n);
+        std::fclose(f);
+    }
+    return out;
+}
+
+// Writes `bytes` to `p` unless it already holds them (through a temporary file, so a reader never sees half of it).
+// True: it was written.
+bool writeIfDifferent(const fs::path& p, const std::string& bytes) {
+    std::error_code ec;
+    if (fs::exists(p, ec) && readAll(p) == bytes) return false;
+    fs::create_directories(p.parent_path(), ec);
+    const fs::path tmp = p.string() + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    if (std::fclose(f) != 0 || !ok) { fs::remove(tmp, ec); return false; }
+    fs::rename(tmp, p, ec);
+    if (ec) { fs::remove(tmp, ec); return false; }
+    return true;
+}
+
+// The Exec= line's program: in double quotes, with ", `, $ and \ escaped, then \ escaped again as the file's own
+// string syntax wants ("Frame Studio" has a space; a folder may have anything).
+std::string execQuote(const std::string& path) {
+    std::string q = "\"";
+    for (char c : path) {
+        if (c == '"' || c == '`' || c == '$') q += "\\\\";
+        if (c == '\\') { q += "\\\\\\\\"; continue; }
+        q += c;
+    }
+    return q + "\"";
+}
+
+bool haveTool(const char* name) {
+    std::string out;
+    return run(std::string("command -v ") + name + " >/dev/null 2>&1", {}, out) == 0;
+}
+
+}  // namespace
+
+void registerDesktop() {
+    if (const char* off = std::getenv("FRAME_STUDIO_NO_DESKTOP"); off && *off && std::strcmp(off, "0") != 0) return;
+    std::error_code ec;
+    // The program to start: the AppImage itself when it runs as one (its own path is a mount that goes away)
+    fs::path program;
+    if (const char* appImage = std::getenv("APPIMAGE"); appImage && *appImage) program = appImage;
+    else program = fs::read_symlink("/proc/self/exe", ec);
+    if (program.empty()) return;
+    const fs::path dir = exeDir();
+    const fs::path data = userDataDir();
+    const fs::path hicolor = data / "icons" / "hicolor";
+
+    // Icons: the app's, and the same picture for the two file types (the dark tile reads on light and dark file
+    // browsers alike). From icons/ beside the program, else the one frame-studio.png.
+    bool iconsChanged = false;
+    static const int kSizes[] = {16, 24, 32, 48, 64, 128, 256, 512};
+    static const char* const kNames[] = {"apps/frame-studio", "mimetypes/application-x-frame-environment", "mimetypes/application-x-frame-bundle"};
+    int found = 0;
+    for (int size : kSizes) {
+        const std::string png = readAll(dir / "icons" / ("frame-studio-" + std::to_string(size) + ".png"));
+        if (png.empty()) continue;
+        ++found;
+        const std::string sizeDir = std::to_string(size) + "x" + std::to_string(size);
+        for (const char* name : kNames) iconsChanged |= writeIfDifferent(hicolor / sizeDir / (std::string(name) + ".png"), png);
+    }
+    if (const std::string svg = readAll(dir / "icons" / "frame-studio.svg"); !svg.empty())
+        for (const char* name : kNames) iconsChanged |= writeIfDifferent(hicolor / "scalable" / (std::string(name) + ".svg"), svg);
+    if (found == 0)
+        if (const std::string png = readAll(dir / "frame-studio.png"); !png.empty())
+            for (const char* name : kNames) iconsChanged |= writeIfDifferent(hicolor / "256x256" / (std::string(name) + ".png"), png);
+
+    // File types: .fenv and .fbundle, with their own name and icon in the file browser.
+    const fs::path mimeXml = data / "mime" / "packages" / "frame-studio.xml";
+    const bool mimeIsNew = !fs::exists(mimeXml, ec);
+    const bool mimeChanged = writeIfDifferent(mimeXml,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n"
+        "  <mime-type type=\"application/x-frame-environment\">\n"
+        "    <comment>Frame environment</comment>\n"
+        "    <icon name=\"application-x-frame-environment\"/>\n"
+        "    <glob pattern=\"*.fenv\" weight=\"80\"/>\n"
+        "  </mime-type>\n"
+        "  <mime-type type=\"application/x-frame-bundle\">\n"
+        "    <comment>Frame environment bundle</comment>\n"
+        "    <icon name=\"application-x-frame-bundle\"/>\n"
+        "    <glob pattern=\"*.fbundle\" weight=\"80\"/>\n"
+        "  </mime-type>\n"
+        "</mime-info>\n");
+
+    // The app menu's entry. StartupWMClass and the file's name match the window's app id / WM_CLASS (frame-studio),
+    // which is how the task bar finds its icon.
+    const bool desktopChanged = writeIfDifferent(data / "applications" / "frame-studio.desktop",
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Frame Studio\n"
+        "GenericName=VR Environment Editor\n"
+        "Comment=Make and edit environments for Frame Home on the Steam Frame\n"
+        "Exec=" + execQuote(program.string()) + " %F\n"
+        "Path=" + program.parent_path().string() + "\n"
+        "Icon=frame-studio\n"
+        "Terminal=false\n"
+        "Categories=Graphics;3DGraphics;\n"
+        "Keywords=VR;Steam Frame;Frame Home;environment;home;\n"
+        "MimeType=application/x-frame-environment;application/x-frame-bundle;\n"
+        "StartupWMClass=frame-studio\n"
+        "StartupNotify=true\n");
+
+    if (!iconsChanged && !mimeChanged && !desktopChanged) return;
+    std::fprintf(stderr, "[desktop] registered (%s%s%s)\n", iconsChanged ? "icons " : "", mimeChanged ? "file types " : "",
+                 desktopChanged ? "app entry" : "");
+    // The desktop's caches, so it all shows without logging out. KDE's first (the task bar looks the window's icon up
+    // there as it opens: waited for, briefly); the rest in the background.
+    std::string out;
+    if (desktopChanged || iconsChanged) {
+        if (haveTool("kbuildsycoca6")) run("timeout 5 kbuildsycoca6 >/dev/null 2>&1", {}, out);
+        else if (haveTool("kbuildsycoca5")) run("timeout 5 kbuildsycoca5 >/dev/null 2>&1", {}, out);
+    }
+    std::string later;
+    if (mimeChanged) later += "update-mime-database " + shellQuote((data / "mime").string()) + "; ";
+    if (mimeIsNew)   // Studio opens them on a double-click, unless something else was picked for them already
+        later += "for t in application/x-frame-environment application/x-frame-bundle; do "
+                 "[ -n \"$(xdg-mime query default $t 2>/dev/null)\" ] || xdg-mime default frame-studio.desktop $t; done; ";
+    if (desktopChanged || mimeChanged) later += "update-desktop-database " + shellQuote((data / "applications").string()) + "; ";
+    if (iconsChanged && fs::exists(hicolor / "index.theme", ec)) later += "gtk-update-icon-cache -q -t " + shellQuote(hicolor.string()) + "; ";
+    if (!later.empty()) run("( " + later + ") >/dev/null 2>&1 &", {}, out);
+}
+#endif
+
 }  // namespace platform

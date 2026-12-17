@@ -37,6 +37,12 @@ void openPath(const std::string& pathOrUrl);
 // Starts a program (or, on macOS, a .app) on its own: not waited for, it outlives Frame Studio. False: not started.
 bool launch(const fs::path& program);
 
+// Linux: puts Frame Studio in the desktop's app menu and icon theme (~/.local/share: a .desktop file, the icons, and
+// .fenv / .fbundle as file types it opens), so its icon shows in the task bar, Alt+Tab and the file browser. Written
+// again only when something changed (the program moved, a new icon); FRAME_STUDIO_NO_DESKTOP=1 skips it. Elsewhere:
+// nothing (Windows takes the icon from the .exe, macOS from the bundle).
+void registerDesktop();
+
 // ── Dialogs ── (modal; they block until answered)
 // The window dialogs belong to (Windows: its HWND), so they come up over it. Null: none.
 void setDialogOwner(void* nativeWindow);

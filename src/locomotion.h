@@ -49,13 +49,18 @@ public:
         fs::create_directories(dir, ec);
         const char* binding = R"({ "bindings": { "/actions/main": {
   "sources": [
-    { "path": "/user/hand/left/input/thumbstick", "mode": "joystick", "inputs": { "position": { "output": "/actions/main/in/left_stick" } } },
-    { "path": "/user/hand/right/input/thumbstick", "mode": "joystick", "inputs": { "position": { "output": "/actions/main/in/right_stick" } } },
+    { "path": "/user/hand/left/input/thumbstick", "mode": "joystick", "inputs": { "position": { "output": "/actions/main/in/left_stick" }, "click": { "output": "/actions/main/in/left_stick_click" } } },
+    { "path": "/user/hand/right/input/thumbstick", "mode": "joystick", "inputs": { "position": { "output": "/actions/main/in/right_stick" }, "click": { "output": "/actions/main/in/right_stick_click" } } },
     { "path": "/user/hand/left/input/trigger", "mode": "button", "inputs": { "click": { "output": "/actions/main/in/left_trigger" } } },
-    { "path": "/user/hand/right/input/trigger", "mode": "button", "inputs": { "click": { "output": "/actions/main/in/right_trigger" } } } ],
+    { "path": "/user/hand/right/input/trigger", "mode": "button", "inputs": { "click": { "output": "/actions/main/in/right_trigger" } } },
+    { "path": "/user/hand/left/input/grip", "mode": "button", "inputs": { "click": { "output": "/actions/main/in/left_grip" } } },
+    { "path": "/user/hand/right/input/grip", "mode": "button", "inputs": { "click": { "output": "/actions/main/in/right_grip" } } } ],
   "poses": [
     { "output": "/actions/main/in/left_aim", "path": "/user/hand/left/pose/tip" },
-    { "output": "/actions/main/in/right_aim", "path": "/user/hand/right/pose/tip" } ] } },
+    { "output": "/actions/main/in/right_aim", "path": "/user/hand/right/pose/tip" } ],
+  "haptics": [
+    { "output": "/actions/main/out/haptic", "path": "/user/hand/left/output/haptic" },
+    { "output": "/actions/main/out/haptic", "path": "/user/hand/right/output/haptic" } ] } },
   "controller_type": "%TYPE%", "description": "Frame Home: walk, turn, teleport", "name": "Frame Home" })";
         const char* types[] = {"frame_controller", "knuckles", "oculus_touch", "vive_cosmos_controller"};
         std::string defaults;
@@ -81,12 +86,20 @@ public:
     { "name": "/actions/main/in/right_aim", "type": "pose" },
     { "name": "/actions/main/in/left_trigger", "type": "boolean" },
     { "name": "/actions/main/in/right_trigger", "type": "boolean" },
+    { "name": "/actions/main/in/left_grip", "type": "boolean" },
+    { "name": "/actions/main/in/right_grip", "type": "boolean" },
+    { "name": "/actions/main/in/left_stick_click", "type": "boolean" },
+    { "name": "/actions/main/in/right_stick_click", "type": "boolean" },
+    { "name": "/actions/main/out/haptic", "type": "vibration" },
     { "name": "/actions/main/in/gaze", "type": "eyetracking" } ],
   "action_sets": [ { "name": "/actions/main", "usage": "leftright" } ],
   "localization": [ { "language_tag": "en_US", "/actions/main": "Frame Home",
     "/actions/main/in/left_stick": "Walk", "/actions/main/in/right_stick": "Turn and teleport",
     "/actions/main/in/left_aim": "Left hand", "/actions/main/in/right_aim": "Teleport aim",
-    "/actions/main/in/left_trigger": "Sit: left hand", "/actions/main/in/right_trigger": "Sit: right hand", "/actions/main/in/gaze": "Where you look" } ]
+    "/actions/main/in/left_trigger": "Sit: left hand", "/actions/main/in/right_trigger": "Sit: right hand",
+    "/actions/main/in/left_grip": "Grab a window: left hand", "/actions/main/in/right_grip": "Grab a window: right hand",
+    "/actions/main/in/left_stick_click": "Lock movement: click both sticks", "/actions/main/in/right_stick_click": "Lock movement: click both sticks",
+    "/actions/main/out/haptic": "Movement locked or unlocked", "/actions/main/in/gaze": "Where you look" } ]
 })";
         vr::IVRInput* in = vr::VRInput();
         if (!in || in->SetActionManifestPath(fs::absolute(dir / "actions.json").u8string().c_str()) != vr::VRInputError_None) return false;
@@ -101,7 +114,12 @@ public:
         in->GetActionHandle("/actions/main/in/left_aim", &leftAim_);
         in->GetActionHandle("/actions/main/in/right_trigger", &trigger_[0]);
         in->GetActionHandle("/actions/main/in/left_trigger", &trigger_[1]);
+        in->GetActionHandle("/actions/main/in/right_grip", &grip_[0]);
+        in->GetActionHandle("/actions/main/in/left_grip", &grip_[1]);
         in->GetActionHandle("/actions/main/in/gaze", &gaze_);
+        in->GetActionHandle("/actions/main/in/right_stick_click", &stickClick_[0]);
+        in->GetActionHandle("/actions/main/in/left_stick_click", &stickClick_[1]);
+        in->GetActionHandle("/actions/main/out/haptic", &haptic_);
         // The landing ring: a flat overlay placed in the room each frame while aiming — only when Frame Home can't draw
         // the arc itself (setRingFallback).
         if (vr::VROverlay() && vr::VROverlay()->CreateOverlay("framehome.teleport", "Teleport", &ring_) == vr::VROverlayError_None) {
@@ -131,6 +149,7 @@ public:
         if (gravityMode_) walker_.build(world_);
     }
     const HomeWorld& world() const { return world_; }            // as walked (the debug overlay draws it)
+    float floorY() const { return floorY_; }                       // the floor you stand on (the rig sits lift_ above it)
     const WalkGrid* walkGrid() const { return runtime_.grid(); }
 
     // Back to the first spawn, standing, nothing under way (a new home, or a fall too far).
@@ -182,6 +201,21 @@ public:
         return true;
     }
     void setPoseValid(bool v) { poseValid_ = v; }
+    // A trigger held now (0 right, 1 left), whether or not the controllers are Frame Home's.
+    bool triggerHeld(int hand) const { return hand >= 0 && hand < 2 && rawTrigger_[hand]; }
+    bool gripHeld(int hand) const { return hand >= 0 && hand < 2 && rawGrip_[hand]; }
+    bool stickClickHeld(int hand) const { return hand >= 0 && hand < 2 && rawStickClick_[hand]; }
+    // A short buzz in a hand (or both: -1): movement locked or unlocked.
+    void buzz(int hand, float seconds, float amplitude) {
+        if (!haptic_ || !vr::VRInput()) return;
+        for (int h = 0; h < 2; ++h)
+            if ((hand < 0 || hand == h) && handSource_[h] != vr::k_ulInvalidInputValueHandle)
+                vr::VRInput()->TriggerHapticVibrationAction(haptic_, 0, seconds, 160, amplitude, handSource_[h]);
+    }
+    float rightStickX() const { return rawRight_[0]; }
+    float rightStickY() const { return rawRight_[1]; }
+    // A window held: the right stick is for it (push, pull, size), not turning or teleporting; walking goes on.
+    void takeRightStick(bool taken) { if (taken && !rightStickTaken_ && aiming_) dropAim(); rightStickTaken_ = taken; }
     void setControllerInputEnabled(bool enabled) {
         if (controllerInputEnabled_ == enabled) return;
         controllerInputEnabled_ = enabled;
@@ -302,6 +336,31 @@ public:
                 active.ulActionSet = set_;
                 vr::IVRInput* input = vr::VRInput();
                 inputRead = input->UpdateActionState(&active, sizeof active, 1) == vr::VRInputError_None;
+                // The triggers as they are, also while the sticks aren't Frame Home's (a game window in focus: a
+                // click off it gives them back).
+                for (int h = 0; h < 2; ++h) {
+                    vr::InputDigitalActionData_t button = {};
+                    rawTrigger_[h] = inputRead && trigger_[h] && handSource_[h] != vr::k_ulInvalidInputValueHandle &&
+                                     input->GetDigitalActionData(trigger_[h], &button, sizeof button, handSource_[h]) == vr::VRInputError_None &&
+                                     button.bActive && button.bState;
+                    button = {};
+                    rawGrip_[h] = inputRead && grip_[h] && handSource_[h] != vr::k_ulInvalidInputValueHandle &&
+                                  input->GetDigitalActionData(grip_[h], &button, sizeof button, handSource_[h]) == vr::VRInputError_None &&
+                                  button.bActive && button.bState;
+                    button = {};
+                    rawStickClick_[h] = inputRead && stickClick_[h] && handSource_[h] != vr::k_ulInvalidInputValueHandle &&
+                                        input->GetDigitalActionData(stickClick_[h], &button, sizeof button, handSource_[h]) == vr::VRInputError_None &&
+                                        button.bActive && button.bState;
+                }
+                {   // the right stick as it is: a window held is pushed, pulled and sized with it
+                    vr::InputAnalogActionData_t stick = {};
+                    rawRight_[0] = rawRight_[1] = 0;
+                    if (inputRead && handSource_[0] != vr::k_ulInvalidInputValueHandle &&
+                        input->GetAnalogActionData(rightStick_, &stick, sizeof stick, handSource_[0]) == vr::VRInputError_None && stick.bActive) {
+                        rawRight_[0] = stick.x;
+                        rawRight_[1] = stick.y;
+                    }
+                }
                 if (inputRead && controllerInputEnabled_) {
                     // A gamepad can have its own Steam Input binding. Only read the corresponding VR hand.
                     auto readStick = [&](vr::VRActionHandle_t action, vr::InputAnalogActionData_t& stick, int hand) {
@@ -331,6 +390,7 @@ public:
                 waitForNeutral_ = false;
             const bool blocked = !controllerInputEnabled_ || waitForNeutral_;
             if (blocked) l.bActive = r.bActive = trig[0] = trig[1] = false;
+            if (rightStickTaken_) r.bActive = false;   // (a window held: the right stick moves and sizes it, no turning)
             if (!r.bActive && aiming_) dropAim();
             // Walk: the stick in the direction the head faces (flattened). Seated, it stands you up first. Walking
             // off, the stick is dead (a teleport-only user with a worn stick doesn't drift); mid-dash or blink too.
@@ -490,8 +550,7 @@ public:
             }
         }
         // The floor under the head (stick or roomscale walking). A ramp is followed exactly; a step is eased
-        // (critically damped: no jolt as it starts or ends). Nothing within a step below: you fall, and land on
-        // whatever is under you; too far, and you're back at the spawn.
+        // (critically damped: no jolt as it starts or ends). Nothing within a step below: the floor stays where it was.
         // The floor is looked for within a step of where you are (down stairs: the next tread, never the floor under the
         // staircase), then a hand's width round (a stair's edge, a seam): only with none there do you fall.
         float f;
@@ -507,17 +566,9 @@ public:
             fallV_ = fallen_ = 0;
         } else if (runtime_.hasFloor()) {
             stepV_ = 0;
-            fallV_ = std::min(fallV_ + 9.8f * dt, 55.0f);
-            const float stepD = fallV_ * dt;
-            if (runtime_.floorAt(head[0], head[2], floorY_, 0.0f, stepD + 0.05f, f)) { floorY_ = targetFloor_ = f; fallV_ = fallen_ = 0; return; }
-            floorY_ -= stepD;
-            targetFloor_ = floorY_;
-            fallen_ += stepD;
-            if (fallen_ > fallLimit_) {
-                ++respawns_;
-                std::fprintf(stderr, "frame-home: fell %.0f m: back to the spawn\n", fallen_);
-                toSpawn();
-            }
+            // Your body stepped where there's no floor (off an edge, into a wall, past the walkable area): the floor
+            // stays where it was under you. Only a stick can move you, and it never walks off an edge.
+            fallV_ = 0;
             return;
         }
         const float left = targetFloor_ - floorY_;
@@ -527,28 +578,66 @@ public:
 private:
     // Scale is true metres end to end (Meta's homes are authored in metres, floor at y = 0), so the home looks its
     // real size only when the tracking floor is the real floor. A headset whose standing space has no floor (its
-    // origin at the head) puts the eyes at floor level and every room looks giant: after 2 s of tracking with the
-    // eyes under 0.6 m, lift them to a standing 1.65 m. FH_EYE_HEIGHT=<metres> forces an eye height; 0 = never lift.
+    // origin at the head, or one set too high) puts the eyes at floor level and every room looks giant: after 2 s of
+    // tracking with the eyes under kLowEyes, lift them to a standing 1.65 m (and again whenever they stay that low).
+    // Otherwise the home's floor is SteamVR's floor (Room Setup, the Chaperone), wherever your head is: sitting on the floor or a low seat
+    // included. FH_EYE_HEIGHT=<metres> forces an eye height; 0 = never lift.
+    static constexpr float kLowEyes = 0.35f;   // lower than anyone's eyes, even sitting on the floor (m): no floor at all
     void checkEyeHeight(float dt, float headY) {
-        if (liftDecided_ || headY == 0 || !poseValid_) return;   // only real head poses count (not asleep / lost)
-        static const char* forced = std::getenv("FH_EYE_HEIGHT");
+        if (headY == 0 || !poseValid_) return;   // only real head poses count (not asleep / lost)
+        static const char* forcedEnv = std::getenv("FH_EYE_HEIGHT");
+        static const float kChosen[] = {0, 0, 1.5f, 1.65f, 1.8f};
+        const bool forced = forcedEnv || eyeMode_ >= 1;
         if (forced) {
-            const float want = static_cast<float>(std::atof(forced));
+            if (liftDecided_) return;
+            seenTime_ += dt;
+            if (!forcedEnv && seenTime_ < 0.5f) return;   // (a moment of tracking first: not the pose it woke up with)
+            const float want = forcedEnv ? static_cast<float>(std::atof(forcedEnv)) : kChosen[eyeMode_];
             lift_ = want > 0 ? want - headY : 0;
             liftDecided_ = true;
             std::fprintf(stderr, "frame-home: eye height forced to %.2f m (tracking %.2f m)\n", want, headY);
             return;
         }
-        lowTime_ = headY < 0.6f ? lowTime_ + dt : 0;
-        seenTime_ += dt;
-        if (lowTime_ > 2.0f) {
+        if (!liftDecided_) {
+            lowTime_ = headY < kLowEyes ? lowTime_ + dt : 0;
+            seenTime_ += dt;
+            if (lowTime_ > 2.0f) {
+                lift_ = 1.65f - headY;
+                liftDecided_ = true;
+                std::fprintf(stderr, "frame-home: tracking floor looks unset (eyes %.2f m over it): lifting to 1.65 m\n", headY);
+            } else if (seenTime_ > 4.0f) {
+                if (lift_ != 0) std::fprintf(stderr, "frame-home: tracking floor is real again (eyes %.2f m): no lift\n", headY);
+                lift_ = 0;                                   // a real floor: true scale, no lift
+                liftDecided_ = true;
+            }
+            return;
+        }
+        // Decided, but the floor moved since (a recenter, the tracking's floor re-guessed): eyes in the floor, or far
+        // over a standing height, for 2 s means the floor is wrong, not you. Back to a standing 1.65 m.
+        const float eyes = headY + lift_;
+        wrongTime_ = (eyes < kLowEyes || (lift_ > 0 && eyes > 2.3f)) ? wrongTime_ + dt : 0;
+        if (wrongTime_ > 4.0f) {
             lift_ = 1.65f - headY;
-            liftDecided_ = true;
-            std::fprintf(stderr, "frame-home: tracking floor looks unset (eyes %.2f m over it): lifting to 1.65 m\n", headY);
-        } else if (seenTime_ > 4.0f) {
-            liftDecided_ = true;                             // a real floor: true scale, no lift
+            wrongTime_ = 0;
+            std::fprintf(stderr, "frame-home: eyes %.2f m over the floor: lifted back to 1.65 m\n", eyes);
         }
     }
+
+public:
+    // A recenter (SteamVR's standing space moved): the floor is looked at again.
+    // Settings > Eye height: 0 auto, 1 the tracking floor, 2-4 a standing 1.5 / 1.65 / 1.8 m.
+    void setEyeHeight(int mode) {
+        if (mode == eyeMode_) return;
+        eyeMode_ = mode;
+        if (mode <= 1) lift_ = 0;
+        recheckFloor();
+    }
+    void recheckFloor() {
+        if (std::getenv("FH_EYE_HEIGHT")) return;
+        liftDecided_ = false;
+        lowTime_ = seenTime_ = wrongTime_ = 0;
+    }
+private:
 
     // Sits in seat i: the head over the seat, turned to face the seat's way (its yaw, as Frame Studio's arrow shows it:
     // 0 faces -Z), eyes kSeatedEye over its surface (whatever your real height: you may be standing in the room).
@@ -775,13 +864,20 @@ private:
     bool ownInput_ = false;
     bool controllerInputEnabled_ = true, waitForNeutral_ = false;
     vr::VRInputValueHandle_t handSource_[2] = {vr::k_ulInvalidInputValueHandle, vr::k_ulInvalidInputValueHandle};
-    float lift_ = 0, lowTime_ = 0, seenTime_ = 0;
+    float lift_ = 0, lowTime_ = 0, seenTime_ = 0, wrongTime_ = 0;
+    int eyeMode_ = 0;
     bool poseValid_ = true;
     bool liftDecided_ = false;
     bool ok_ = false;
     vr::VRActionSetHandle_t set_ = 0;
     vr::VRActionHandle_t leftStick_ = 0, rightStick_ = 0, rightAim_ = 0, leftAim_ = 0, gaze_ = 0;
     vr::VRActionHandle_t trigger_[2] = {0, 0};           // 0 right, 1 left
+    bool rawTrigger_[2] = {false, false}, rawGrip_[2] = {false, false}, rightStickTaken_ = false;
+    bool rawStickClick_[2] = {false, false};
+    vr::VRActionHandle_t stickClick_[2] = {vr::k_ulInvalidActionHandle, vr::k_ulInvalidActionHandle};
+    vr::VRActionHandle_t haptic_ = vr::k_ulInvalidActionHandle;
+    vr::VRActionHandle_t grip_[2] = {0, 0};              // 0 right, 1 left
+    float rawRight_[2] = {0, 0};
     bool trigHeld_[2] = {false, false};                  // last frame's (a press is the edge)
     int pointed_[2] = {-1, -1};                          // the seat each hand points at
     vr::VROverlayHandle_t ring_ = 0;

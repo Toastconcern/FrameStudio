@@ -159,12 +159,17 @@ public:
     }
 
     // Copies `rgba` (w x h x 4) into the next image and shows it on `ov`. False: the caller should fall back.
+    // busy(): false came only from the GPU being slow this once (a copy not done in time: the GPU taken by a restart, a
+    // game loading); nothing was shown, and the next upload tries again. Falling back to SetOverlayRaw for that made
+    // the panel flicker from then on.
+    bool busy() const { return busy_; }
     bool upload(vr::VROverlayHandle_t ov, const uint8_t* rgba, std::string& err) {
+        busy_ = false;
         if (!ok_) return false;
         Slot& s = slots_[next_];
-        next_ = (next_ + 1) % kSlots;
         // This slot was last shown two uploads ago: its copy finished long since, but don't assume.
-        if (vkWaitForFences(dev_, 1, &s.fence, VK_TRUE, 1000000000ull) != VK_SUCCESS) { err = "fence timeout"; return false; }
+        if (vkWaitForFences(dev_, 1, &s.fence, VK_TRUE, 50000000ull) != VK_SUCCESS) { err = "fence timeout"; busy_ = true; return false; }
+        next_ = (next_ + 1) % kSlots;
         vkResetFences(dev_, 1, &s.fence);
         std::memcpy(s.mapped, rgba, static_cast<size_t>(w_) * h_ * 4);
         vkResetCommandBuffer(s.cmd, 0);
@@ -198,7 +203,8 @@ public:
         if (VkResult r = vkQueueSubmit(queue_, 1, &si, s.fence); r != VK_SUCCESS) { err = "vkQueueSubmit " + std::to_string(r); return false; }
         s.used = true;
         // The whole image is in before SteamVR looks at it.
-        if (vkWaitForFences(dev_, 1, &s.fence, VK_TRUE, 1000000000ull) != VK_SUCCESS) { err = "copy fence timeout"; return false; }
+        // (not shown until it's in; the slot's fence is waited on again before it's next written)
+        if (vkWaitForFences(dev_, 1, &s.fence, VK_TRUE, 100000000ull) != VK_SUCCESS) { err = "copy fence timeout"; busy_ = true; return false; }
         vr::VRVulkanTextureData_t vt = {};
         vt.m_nImage = reinterpret_cast<uint64_t>(s.image);
         vt.m_pDevice = reinterpret_cast<VkDevice_T*>(dev_);
@@ -334,6 +340,7 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     std::vector<std::string> devExt_;
     Slot slots_[kSlots];
+    bool busy_ = false;
     int next_ = 0;
     bool ok_ = false;
 

@@ -2,6 +2,7 @@
 // ids past the bound or defined twice, an unterminated string, a function never ended) are caught before the driver.
 // Files given on the command line are checked too (all must pass) and timed: tests_loco/spv_check_test *.spv
 #include "spv_check.h"
+#include "spv_reflect.h"
 #include "clay_spirv.h"
 #include "debug_spirv.h"
 #include "guide_spirv.h"
@@ -67,6 +68,39 @@ int main(int argc, char** argv) {
         for (size_t i = 5; i < c.size(); i += c[i] >> 16)
             if ((c[i] & 0xFFFF) == 15) { for (uint32_t k = 3; k < (c[i] >> 16); ++k) c[i + k] = 0x41414141u; break; }
         refused(c, "an entry point name never terminated: refused");
+    }
+    {   // raw GPU memory: the first capability swapped for PhysicalStorageBufferAddresses (then Addresses)
+        auto c = base;
+        if ((c[5] & 0xFFFF) == 17) {
+            c[6] = 5347; refused(c, "PhysicalStorageBufferAddresses: refused");
+            c[6] = 4; refused(c, "Addresses: refused");
+        }
+    }
+    {   // a pointer type in the PhysicalStorageBuffer storage class
+        auto c = base;
+        for (size_t i = 5; i < c.size(); i += c[i] >> 16)
+            if ((c[i] & 0xFFFF) == 32 && (c[i] >> 16) >= 4) { c[i + 2] = 5349; break; }
+        refused(c, "a physical storage buffer pointer: refused");
+    }
+    {   // reflection: a block member 4 GB in (it would be written past its buffer) makes the layout refused
+        bool anyBlock = false, refusedAll = true;
+        for (const auto& sh : shipped) {
+            auto c = sh;
+            bool changed = false;
+            for (size_t i = 5; i < c.size(); i += c[i] >> 16)
+                if ((c[i] & 0xFFFF) == 72 && (c[i] >> 16) >= 5 && c[i + 3] == 35) { c[i + 4] = 0xFFFFFF00u; changed = true; }
+            spv::Module m;
+            if (!changed || !spv::reflect(sh, m) || (m.resources.empty() && m.pushMembers.empty())) continue;
+            anyBlock = true;
+            spv::Module bad;
+            refusedAll &= !spv::reflect(c, bad);
+        }
+        expect(anyBlock, "(a built-in shader has a block to break)");
+        expect(refusedAll, "a member offset 4 GB in: layout refused");
+        spv::Module ok;
+        bool allOk = true;
+        for (const auto& sh : shipped) allOk &= spv::reflect(sh, ok);
+        expect(allOk, "every built-in shader's layout is accepted");
     }
     {   // the module ends inside its function (OpFunctionEnd dropped)
         auto c = base;

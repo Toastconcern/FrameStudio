@@ -163,7 +163,11 @@ std::shared_ptr<OpaLoader> loadClay(Reader& r, size_t meshes) {
     for (auto& c : L->clips) {
         if (r.bad) return nullptr;
         c.numJoints = r.pod<int>(); c.numFrames = r.pod<int>(); c.parents = r.vec<int>(); c.mats = r.vec<float>();
-        if (c.numJoints < 0 || c.numFrames < 0 || c.mats.size() < static_cast<size_t>(c.numFrames) * c.numJoints * 16) return nullptr;
+        if (c.numJoints < 0 || c.numFrames < 0 || c.numJoints > 4096 || c.numFrames > 10000000 ||
+            c.mats.size() < static_cast<size_t>(c.numFrames) * c.numJoints * 16) return nullptr;
+        // every joint's parent: another joint, or none (-1); never an index past the joints
+        if (c.parents.size() < static_cast<size_t>(c.numJoints)) return nullptr;
+        for (int j = 0; j < c.numJoints; ++j) if (c.parents[j] < -1 || c.parents[j] >= c.numJoints) return nullptr;
     }
     L->skinRecs.resize(r.count(57));
     for (auto& sr : L->skinRecs) {

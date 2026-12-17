@@ -43,6 +43,7 @@ inline std::string readString(const uint32_t* w, size_t n) {
     return s.substr(0, s.find('\0'));
 }
 
+inline bool saneLayout(const Module& m);
 inline bool reflect(const std::vector<uint32_t>& code, Module& out) {
     if (code.size() < 5 || code[0] != 0x07230203u) return false;
     struct Type { uint32_t op = 0; std::vector<uint32_t> a; };
@@ -229,6 +230,24 @@ inline bool reflect(const std::vector<uint32_t>& code, Module& out) {
             default: continue;
         }
         out.resources.push_back(r);
+    }
+    return saneLayout(out);
+}
+
+// A shader's layout as a real one has it; anything else (an offset 4 GB in, a block bigger than any GPU allows, an
+// array of a billion textures) is refused, so no buffer is ever sized or written from such numbers. A shader comes
+// from an environment file, and anyone can make one.
+inline bool saneLayout(const Module& m) {
+    constexpr uint64_t kBlock = 64 * 1024, kStorage = 64ull << 20, kPush = 256;
+    auto fits = [](const std::vector<Member>& ms, uint64_t size) {
+        for (const Member& x : ms) if (uint64_t(x.offset) + x.size > size) return false;
+        return true;
+    };
+    if (m.pushSize > kPush || !fits(m.pushMembers, kPush)) return false;
+    for (const Resource& r : m.resources) {
+        if (r.set > 8 || r.binding > 64 || r.count == 0 || r.count > 64) return false;
+        const uint64_t cap = r.kind == ResKind::StorageBuffer ? kStorage : kBlock;
+        if (r.size > cap || !fits(r.members, r.size ? r.size : cap)) return false;
     }
     return true;
 }

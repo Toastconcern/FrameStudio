@@ -16,4 +16,7 @@ bool isModelPath(const std::string& path);
 bool isSkyPanoramaPath(const std::string& path);
 
 // `files` receives every file the model read (itself, external buffers, textures), so a .fenv can carry them.
+// Models under `root` (where environment files are unpacked) read only files in their own folder. Set once, before
+// any loading.
+void setModelSandbox(const std::string& root);
 bool importModel(const std::string& path, std::vector<MeshData>& meshes, std::vector<std::string>& files, std::string& error);

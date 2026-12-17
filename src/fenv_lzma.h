@@ -19,4 +19,5 @@ enum class FenvPacking { Smallest, Fast };
 bool fenvLzmaCompress(const uint8_t* data, size_t size, std::vector<uint8_t>& out, std::string& error,
                       FenvPacking packing = FenvPacking::Smallest, const std::function<void(size_t, size_t)>& progress = {});
 bool fenvLzmaIsStream(const uint8_t* data, size_t size);
-bool fenvLzmaDecompress(const uint8_t* data, size_t size, std::vector<uint8_t>& out, std::string& error);
+// maxOut: the most it may unpack to (the room left in an environment's budget); more is refused before allocating.
+bool fenvLzmaDecompress(const uint8_t* data, size_t size, std::vector<uint8_t>& out, std::string& error, uint64_t maxOut = UINT64_MAX);

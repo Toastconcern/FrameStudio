@@ -39,7 +39,36 @@ std::string lower(std::string s) {
     return s;
 }
 
+// Models from an environment file (unpacked under the sandbox root, setModelSandbox) read only files in their own
+// folder: a model's "../../.ssh/id_ed25519" texture or buffer, or an absolute path, isn't opened (and so can't end up
+// packed into an environment re-saved from it), nor a pipe or device that would hang the load. A model the user
+// picked from their own disk reads as before. t_modelDir: the folder the model on this thread may read ("": any).
+std::string g_sandboxRoot;
+thread_local fs::path t_modelDir;
+bool inside(const fs::path& base, const fs::path& p) {
+    std::error_code ec;
+    const fs::path b = fs::weakly_canonical(base, ec), q = fs::weakly_canonical(p, ec);
+    if (b.empty() || q.empty()) return false;
+    auto bi = b.begin(), qi = q.begin();
+    for (; bi != b.end(); ++bi, ++qi) {
+        if (bi->empty() && std::next(bi) == b.end()) break;   // (a trailing separator)
+        if (qi == q.end() || *bi != *qi) return false;
+    }
+    return true;
+}
+bool mayRead(const std::string& path) {
+    if (t_modelDir.empty()) return true;
+    std::error_code ec;
+    const fs::path p = fs::u8path(path);
+    return inside(t_modelDir, p) && fs::is_regular_file(p, ec);
+}
+bool confinedOpen(void* user, ufbx_stream* stream, const char* path, size_t len, const ufbx_open_file_info* info) {
+    if (!mayRead(std::string(path, len))) return false;
+    return ufbx_default_open_file(user, stream, path, len, info);
+}
+
 std::vector<u8> readFile(const std::string& path) {
+    if (!mayRead(path)) return {};
     std::ifstream f(fs::u8path(path), std::ios::binary);
     return std::vector<u8>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
@@ -47,6 +76,7 @@ std::vector<u8> readFile(const std::string& path) {
 // cgltf's file reads, by the UTF-8 path as a wide name on Windows (its own fopen takes the ANSI code page, so a
 // model under C:\Users\Zoë\ wasn't found).
 cgltf_result gltfRead(const cgltf_memory_options*, const cgltf_file_options*, const char* path, cgltf_size* size, void** data) {
+    if (!mayRead(path)) return cgltf_result_file_not_found;
     std::ifstream f(fs::u8path(path), std::ios::binary);
     if (!f) return cgltf_result_file_not_found;
     std::vector<char> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -125,7 +155,7 @@ bool importGltf(const std::string& path, std::vector<MeshData>& meshes, std::vec
             std::string rel = data->buffers[b].uri;   // (as written in the file: "my%20model.bin" is "my model.bin")
             cgltf_decode_uri(rel.data());
             rel.resize(std::strlen(rel.c_str()));
-            files.push_back((dir / fs::u8path(rel)).u8string());
+            if (const std::string full = (dir / fs::u8path(rel)).u8string(); mayRead(full)) files.push_back(full);
         }
     std::map<const cgltf_image*, Image> images;
     auto image = [&](const cgltf_texture_view& view) -> const Image* {
@@ -240,6 +270,7 @@ bool importUfbx(const std::string& path, std::vector<MeshData>& meshes, std::vec
     opts.space_conversion = UFBX_SPACE_CONVERSION_MODIFY_GEOMETRY;
     opts.load_external_files = true;
     opts.ignore_missing_external_files = true;   // (an OBJ whose .mtl is missing opens, untextured, instead of not at all)
+    opts.open_file_cb.fn = confinedOpen;         // (an environment's model: only files in its own folder)
     ufbx_error err;
     ufbx_scene* scene = ufbx_load_file(path.c_str(), &opts, &err);
     if (!scene) {
@@ -654,10 +685,19 @@ bool isModelPath(const std::string& path) {
     return ext == ".gltf" || ext == ".glb" || ext == ".fbx" || ext == ".obj" || ext == ".stl" || ext == ".ply" || ext == ".fvid" || isSkyPanoramaPath(path);
 }
 
+void setModelSandbox(const std::string& root) { g_sandboxRoot = root; }
+
 bool importModel(const std::string& path, std::vector<MeshData>& meshes, std::vector<std::string>& files, std::string& error) {
     // Each runs on a loader thread of its own: a model too big for memory (bad_alloc, length_error) must come back as
     // an error, not escape the thread and end the program (with the open home's unsaved changes).
     const size_t meshesBefore = meshes.size(), filesBefore = files.size();
+    struct Confine {   // a model unpacked from an environment file: its own folder only, while it loads
+        Confine(const std::string& path) {
+            t_modelDir.clear();
+            if (!g_sandboxRoot.empty() && inside(fs::u8path(g_sandboxRoot), fs::u8path(path))) t_modelDir = fs::u8path(path).parent_path();
+        }
+        ~Confine() { t_modelDir.clear(); }
+    } confine(path);
     try {
         if (isSkyPanoramaPath(path)) return importSkyPanorama(path, meshes, files, error);
         const std::string ext = lower(fs::u8path(path).extension().u8string());

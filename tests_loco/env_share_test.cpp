@@ -15,6 +15,7 @@
 #include "gamescope_focus.h"
 #include "world_apps.h"
 #include "steam_library.h"
+#include "shell_link.h"
 
 #include <sys/wait.h>
 
@@ -244,15 +245,30 @@ int main(int argc, char** argv) {
         }
     }
 
+    {
+        frameshell::Shared bridge;
+        frameshell::View state;
+        state.rig[12] = 4.0f;
+        state.world = 2;
+        state.game = 361420;
+        bridge.publish(state);
+        frameshell::View read;
+        expect(bridge.read(read) && read.world == 2 && read.game == 361420 && read.rig[12] == 4.0f,
+               "the standalone shell receives a coherent world transform and game focus");
+        bridge.sequence.fetch_add(1);
+        expect(!bridge.read(read) && read.rig[12] == 4.0f, "a shell retains the last complete pose while the renderer writes");
+    }
+
     // Mismatched pairs: what the layer maps of each State a Frame Home might send.
     {
         const auto v5 = envshare::stateLayout(5, envshare::kStateV5Size), v6 = envshare::stateLayout(6, envshare::kStateV6Size),
-                   v7 = envshare::stateLayout(6, envshare::kStateV7Size), v8 = envshare::stateLayout(6, sizeof(envshare::State)), shortV6 = envshare::stateLayout(6, envshare::kStateV6Size - 8),
+                   v7 = envshare::stateLayout(6, envshare::kStateV7Size), v8 = envshare::stateLayout(6, envshare::kStateV8Size), v9 = envshare::stateLayout(6, sizeof(envshare::State)), shortV6 = envshare::stateLayout(6, envshare::kStateV6Size - 8),
                    shortV5 = envshare::stateLayout(5, envshare::kStateV5Size - 1), v5big = envshare::stateLayout(5, sizeof(envshare::State));
         expect(v5.size == envshare::kStateV5Size && !v5.motion, "an older (v5) Frame Home's State: mapped to its end, no Motion");
         expect(v6.size == envshare::kStateV6Size && v6.motion, "a v6 Frame Home's State: mapped to its end (no sequence counts)");
         expect(v7.size == envshare::kStateV7Size && v7.motion, "a v7 State: sequence counts without the background flag");
-        expect(v8.size == sizeof(envshare::State) && v8.motion, "this Frame Home's State: all of it");
+        expect(v8.size == envshare::kStateV8Size && v8.motion, "a v8 State: the background flag without the window mask");
+        expect(v9.size == sizeof(envshare::State) && v9.motion, "this Frame Home's State: all of it");
         expect(!shortV6.size && !shortV5.size, "a State shorter than its Hello says: not mapped at all");
         expect(v5big.size == envshare::kStateV5Size, "a v5 Hello with a bigger State: only v5's part read");
         envshare::State s;
@@ -267,6 +283,13 @@ int main(int argc, char** argv) {
         expect(envshare::steamVrBackground(&s, sizeof s), "a flat game hands the background to SteamVR");
         s.version = 7;
         expect(!envshare::steamVrBackground(&s, sizeof s), "ignore the background flag in an older producer's state");
+        s.version = envshare::kStateVersion;
+        expect(envshare::steamVrBackground(&s, envshare::kStateV8Size), "a v8-sized mapping still has the background flag");
+        s.windowMask = 1;
+        expect(envshare::windowMask(&s, sizeof s), "the window mask, from this Frame Home");
+        expect(!envshare::windowMask(&s, envshare::kStateV8Size), "a v8-sized mapping has no window mask");
+        s.version = 8;
+        expect(!envshare::windowMask(&s, sizeof s), "ignore the window mask in an older producer's state");
         expect(gamescope::focusedGame("GAMESCOPE_FOCUSED_APP = 361420") == 361420, "Gamescope reports Astroneer as a flat game");
         expect(!gamescope::focusedGame("GAMESCOPE_FOCUSED_APP = 769") &&
                !gamescope::focusedGame("GAMESCOPE_FOCUSED_APP = ") &&

@@ -9,6 +9,7 @@
 //     and every result type an id the module defines
 //   - the literal strings of the debug and mode-setting instructions nul-terminated inside their instruction, and
 //     the ids those instructions name under the bound
+//   - no raw memory: none of the capabilities, opcodes or pointer kinds that make pointers from numbers
 //   - an OpCapability first, one OpMemoryModel, at least one OpEntryPoint, functions opened and closed in order (none
 //     inside another), blocks and parameters only inside functions
 // Linear in the module: well under a millisecond for a home's biggest shader (tests_loco/spv_check_test.cpp).
@@ -20,6 +21,9 @@
 namespace spvcheck {
 
 namespace detail {
+// Capabilities that give a shader pointers made from numbers: Addresses (4), Kernel (6), VariablePointersStorageBuffer
+// (4441), VariablePointers (4442), PhysicalStorageBufferAddresses (5347).
+constexpr bool rawMemoryCapability(uint32_t c) { return c == 4 || c == 6 || c == 4441 || c == 4442 || c == 5347; }
 // (opcode << 2) | (1: has a result id) | (2: has a result type), sorted, for every opcode the SPIR-V headers know
 // (third_party/spirv-headers; regenerate with tools/gen_spv_ops.py). An opcode not in it is passed over unchecked.
 constexpr uint16_t kOps[] = {
@@ -132,6 +136,13 @@ inline bool check(const uint32_t* code, size_t words, std::string* why = nullptr
         const uint32_t* w = code + i;
         if (first && op != OpCapability) return fail("doesn't start with OpCapability", i);
         first = false;
+        // No raw memory: a shader that turns numbers into pointers (physical addresses, OpenCL-style Addresses,
+        // variable pointers) could read and write anywhere the GPU can see. Meta's homes never do; anything that
+        // asks to is refused.
+        if (op == OpCapability && n >= 2 && rawMemoryCapability(w[1])) return fail("asks for raw GPU memory access", i);
+        if (op == 117 /*OpConvertPtrToU*/ || op == 120 /*OpConvertUToPtr*/) return fail("converts between numbers and pointers", i);
+        if ((op == 32 /*OpTypePointer*/ && n >= 3 && w[2] == 5349) || (op == OpTypeForwardPointer && n >= 3 && w[2] == 5349))
+            return fail("uses a physical storage buffer pointer", i);
         const int flags = opFlags(op);
         if (flags > 0) {
             const uint32_t at = (flags & 2) ? 2u : 1u;

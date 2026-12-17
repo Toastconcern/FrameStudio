@@ -63,3 +63,4 @@ id_ed25519*
 *Zone.Identifier
 # astcenc's own test framework (not built here)
 third_party/astcenc/Source/GoogleTest/
+!anchor_driver/framehome/resources/rendermodels/**/*.obj

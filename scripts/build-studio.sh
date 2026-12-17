@@ -11,7 +11,11 @@
 #   macos-arm64  macos-x64                 on a Mac with Xcode's command line tools; MoltenVK is bundled into the
 #                                          app from $MOLTENVK (a libMoltenVK.dylib) or Homebrew's molten-vk
 #   all                                    every target this computer can build
-# Output: dist/FrameStudio-<target>.zip (.tar.gz on Linux).
+#   --debug                                the debug version, built by hand (never by CI's release): debug info,
+#                                          assertions on, -Og; Frame Home's tests (tests_loco) built and, for this
+#                                          computer's own target, run. Goes to build/debug and dist/debug, named -debug.
+# Output: dist/FrameStudio-<target>.zip (.tar.gz on Linux), and the installers: FrameStudio-windows-*-setup.exe
+# (needs makensis), FrameStudio-linux-*-setup.sh, FrameStudio-macos-*.dmg.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIST="$ROOT/dist"
@@ -19,14 +23,17 @@ BUILD="$ROOT/build"
 FRAME_PAYLOAD_DIR=${FRAME_HOME_PAYLOAD_DIR:-}
 CMAKE=${CMAKE:-cmake}
 TARGETS=""
+DEBUG=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --build-dir) BUILD=$2; shift 2 ;;
-        -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+        --debug) DEBUG=1; BUILD="$ROOT/build/debug"; DIST="$ROOT/dist/debug"; shift ;;
+        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
         *) TARGETS="$TARGETS $1"; shift ;;
     esac
 done
-[ -n "$TARGETS" ] || { sed -n '2,19p' "$0"; exit 1; }
+[ -n "$TARGETS" ] || { sed -n '2,18p' "$0"; exit 1; }
+if [ "$DEBUG" = 1 ]; then BUILD_TYPE=Debug SUFFIX=-debug; else BUILD_TYPE=Release SUFFIX=; fi
 if [ -z "$FRAME_PAYLOAD_DIR" ]; then
     for candidate in "$BUILD/frame-home/payload" "$ROOT/build/frame-home/payload"; do
         if [ -d "$candidate" ]; then FRAME_PAYLOAD_DIR=$candidate; break; fi
@@ -39,12 +46,13 @@ say "using Frame Home payload: $FRAME_PAYLOAD_DIR"
 
 configure() {
     source=$1; dir=$2; shift 2
+    [ "$DEBUG" = 1 ] && set -- "-DCMAKE_C_FLAGS_DEBUG=-g -Og" "-DCMAKE_CXX_FLAGS_DEBUG=-g -Og" "$@"
     if [ "${FRAME_USE_CCACHE:-0}" = 1 ]; then
         command -v ccache >/dev/null 2>&1 || { say "FRAME_USE_CCACHE is set but ccache is unavailable"; exit 1; }
-        "$CMAKE" -S "$source" -B "$dir" -DCMAKE_BUILD_TYPE=Release \
+        "$CMAKE" -S "$source" -B "$dir" -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "$@"
     else
-        "$CMAKE" -S "$source" -B "$dir" -DCMAKE_BUILD_TYPE=Release "$@"
+        "$CMAKE" -S "$source" -B "$dir" -DCMAKE_BUILD_TYPE=$BUILD_TYPE "$@"
     fi
 }
 
@@ -75,9 +83,17 @@ build_pc_home() {
     target=$1; shift
     dir="$BUILD/$target-home"
     say "building Frame Home for $target's SteamVR"
-    configure "$ROOT" "$dir" -DFRAME_HOME_PC=ON "$@" > "$dir.configure.log" 2>&1 || {
+    tests=OFF; [ "$DEBUG" = 1 ] && tests=ON
+    configure "$ROOT" "$dir" -DFRAME_HOME_PC=ON -DFRAME_TESTS=$tests "$@" > "$dir.configure.log" 2>&1 || {
         tail -20 "$dir.configure.log"; say "$target: Frame Home configure failed (full log: $dir.configure.log)"; exit 1; }
     "$CMAKE" --build "$dir" --target frame-home frame-switcher --parallel
+    if [ "$DEBUG" = 1 ]; then   # the debug version: the tests built, and run where they can (this computer's own target)
+        "$CMAKE" --build "$dir" --target frame-tests --parallel
+        case "$target:$(uname -s):$(uname -m)" in
+            linux-x64:Linux:x86_64|linux-arm64:Linux:aarch64) say "$target: running the tests"; ctest --test-dir "$dir" --output-on-failure ;;
+            *) say "$target: tests built, not run (another computer's)" ;;
+        esac
+    fi
 }
 
 # pc/ beside Studio: Frame Home for this computer's SteamVR and its installer (Studio's Headset tab runs it), the Steam
@@ -99,22 +115,66 @@ stage_pc() {
 # dist/FrameStudio-<target>: the program and, beside it, frame/ (the headset side Studio installs) and pc/ (Frame Home
 # for this computer's SteamVR, where there is one)
 package() {
-    target=$1 dir="$BUILD/$1" name="FrameStudio-$1"
+    target=$1 dir="$BUILD/$1" name="FrameStudio-$1$SUFFIX"
     stage="$BUILD/stage/$name"
     rm -rf "$stage" && mkdir -p "$stage"
     cp "$ROOT/LICENSE" "$stage/LICENSE.txt"
     case "$target" in
         windows-*) cp "$dir/Frame Studio.exe" "$stage/" && cp -R "$dir/frame" "$stage/frame"
                    stage_pc "$target" "$stage"
-                   (cd "$BUILD/stage" && rm -f "$DIST/$name.zip" && zip -qr "$DIST/$name.zip" "$name") ;;
-        linux-*)   cp "$dir/Frame Studio" "$stage/" && cp -R "$dir/frame" "$stage/frame"
+                   (cd "$BUILD/stage" && rm -f "$DIST/$name.zip" && zip -qr "$DIST/$name.zip" "$name")
+                   windows_setup "$target" "$stage" ;;
+        linux-*)   cp "$dir/Frame Studio" "$dir/frame-studio.png" "$stage/" && cp -R "$dir/icons" "$stage/icons" && cp -R "$dir/frame" "$stage/frame"
                    stage_pc "$target" "$stage"
-                   tar -czf "$DIST/$name.tar.gz" -C "$BUILD/stage" "$name" ;;
+                   cp "$ROOT/studio/linux/install.sh" "$stage/install.sh" && chmod +x "$stage/install.sh" "$stage/Frame Studio"
+                   tar -czf "$DIST/$name.tar.gz" -C "$BUILD/stage" "$name"
+                   # the one-file installer: a short script with the .tar.gz after it
+                   cat "$ROOT/studio/linux/setup-stub.sh" "$DIST/$name.tar.gz" > "$DIST/$name-setup.sh"
+                   chmod +x "$DIST/$name-setup.sh"
+                   say "$target -> dist/$name-setup.sh" ;;
         macos-*)   cp -R "$dir/Frame Studio.app" "$stage/"
                    bundle_moltenvk "$stage/Frame Studio.app"
-                   (cd "$BUILD/stage" && rm -f "$DIST/$name.zip" && ditto -c -k --keepParent "$name" "$DIST/$name.zip") ;;
+                   (cd "$BUILD/stage" && rm -f "$DIST/$name.zip" && ditto -c -k --keepParent "$name" "$DIST/$name.zip")
+                   macos_dmg "$target" "$stage" ;;
     esac
     say "$target -> dist/$(ls "$DIST" | grep "^$name\." | head -1)"
+}
+
+# The installers' version, as x.y.z: $FRAME_VERSION (CI's "v0.2.4") when set, else VERSION's major.minor + ".0".
+VERSION=${FRAME_VERSION:-$(tr -d ' \r\n' < "$ROOT/VERSION" 2>/dev/null || echo 0.0)}
+VERSION=$(printf '%s' "$VERSION" | sed 's/^v//; s/ .*//')
+case "$VERSION" in
+    *.*.*) ;;
+    *.*) VERSION="$VERSION.0" ;;
+    *) VERSION="$VERSION.0.0" ;;
+esac
+printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || VERSION=0.0.0
+
+# dist/FrameStudio-windows-<arch>-setup.exe: the Windows installer (studio/windows/installer.nsi), from the packaged
+# folder. makensis runs here too (Linux: brew install makensis, or the distro's nsis / mingw-nsis package).
+windows_setup() {
+    target=$1 stage=$2
+    if ! command -v makensis >/dev/null 2>&1; then
+        say "warning: no makensis, so no $target setup.exe (the .zip is made all the same)"; return 0
+    fi
+    arch=${target#windows-}
+    makensis -V2 -DSTAGE="$stage" -DOUTFILE="$DIST/FrameStudio-$target-setup.exe" -DVERSION="$VERSION" \
+        -DROOT="$ROOT" -DARCH="$arch" "$ROOT/studio/windows/installer.nsi" || { say "$target: setup.exe failed"; exit 1; }
+    say "$target -> dist/FrameStudio-$target-setup.exe"
+}
+
+# dist/FrameStudio-macos-<arch>.dmg: the disk image a Mac opens, the app beside a link to Applications to drag it onto.
+macos_dmg() {
+    target=$1 stage=$2 vol="$BUILD/dmg-$1"
+    rm -rf "$vol" && mkdir -p "$vol"
+    cp -R "$stage/Frame Studio.app" "$vol/"
+    cp "$stage/LICENSE.txt" "$vol/"
+    ln -s /Applications "$vol/Applications"
+    rm -f "$DIST/FrameStudio-$target.dmg"
+    hdiutil create -quiet -volname "Frame Studio" -srcfolder "$vol" -fs HFS+ -format UDZO -ov "$DIST/FrameStudio-$target.dmg" \
+        || { say "$target: .dmg failed"; exit 1; }
+    rm -rf "$vol"
+    say "$target -> dist/FrameStudio-$target.dmg"
 }
 
 # MoltenVK (Vulkan on Metal) inside the app: Contents/Frameworks/libMoltenVK.dylib, which Studio loads itself when

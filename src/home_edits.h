@@ -17,6 +17,14 @@
 // What the environment is called and its picture, as you set them in Frame Studio (the headset's Environments panel
 // shows them; a .fenv carries them as its name and thumbnail):
 //   "title": "Rainy Haven", "image": "haven.apk.image-1a2b3c4d.jpg"   (the image beside this file, like the sound)
+//
+// Time of day, by the headset's clock (all optional; a Frame Home that doesn't know them skips them):
+//   per object  "hours": [from, to]      shown only from..to (minutes of the day; to < from runs past midnight)
+//               "grab": [kg, bounce]     the creator made it grab-able: picked up with grip, thrown, falls
+//   "timeOfDay": [ { "minute": 1200, "tint": [r, g, b], "amount": 0.4 }, ... ]
+//               a colour laid over the whole view, blended between the times (amount 0: none, 0.9 most)
+//   "appSpots": [ { "name": "Desk", "world": [16 floats], "size": [w, h], "snap": true }, ... ]
+//               places on walls and surfaces for app windows; snap: a window dropped there takes its size and angle
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -38,6 +46,53 @@ struct ObjectEdit {
     // A video screen's sound (MeshData::videoNear / videoFar / videoVolume), as set in Studio: "video": [near, far, volume].
     bool hasVideo = false;
     float video[3] = {2, 8, 1};
+    // Shown only between these minutes of the day (-1: always).
+    int showFrom = -1, showTo = -1;
+    bool hasHours() const { return showFrom >= 0 && showTo >= 0 && showFrom != showTo; }
+    // Grab-able, as the creator set it in Studio (never automatic): its weight (kg) and bounce (0..1).
+    bool grab = false;
+    float mass = 1, bounce = 0.3f;
+};
+
+// Whether something shown from..to (minutes of the day) shows at `minute`.
+inline bool shownAtMinute(int from, int to, float minute) {
+    if (from < 0 || to < 0 || from == to) return true;
+    return from < to ? minute >= from && minute < to : minute >= from || minute < to;
+}
+
+// One point of the day's look: at `minute`, `tint` laid over the view by `amount`.
+struct TimeKey {
+    int minute = 0;
+    float tint[3] = {0.05f, 0.08f, 0.2f};
+    float amount = 0;
+};
+
+// The look at `minute` (0..1440): blended between the keys on either side, round the clock. rgba: tint, amount.
+inline void timeOfDayAt(std::vector<TimeKey> keys, float minute, float rgba[4]) {
+    rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0;
+    if (keys.empty()) return;
+    std::sort(keys.begin(), keys.end(), [](const TimeKey& a, const TimeKey& b) { return a.minute < b.minute; });
+    const TimeKey* before = &keys.back();   // the last key at or before `minute` (yesterday's last when none today)
+    const TimeKey* after = &keys.front();   // the first key after it (tomorrow's first when none later today)
+    for (const TimeKey& k : keys) if (k.minute <= minute) before = &k;
+    for (auto it = keys.rbegin(); it != keys.rend(); ++it) if (it->minute > minute) after = &*it;
+    float span = static_cast<float>(after->minute - before->minute);
+    float into = minute - static_cast<float>(before->minute);
+    if (span <= 0) span += 1440;
+    if (into < 0) into += 1440;
+    const float t = keys.size() == 1 ? 0.0f : std::clamp(into / span, 0.0f, 1.0f);
+    for (int c = 0; c < 3; ++c) rgba[c] = before->tint[c] + (after->tint[c] - before->tint[c]) * t;
+    rgba[3] = std::clamp(before->amount + (after->amount - before->amount) * t, 0.0f, 0.95f);
+}
+
+// A place on a wall or surface for app windows (Studio's App Spot): its centre and facing (world: the spot's +Z out of
+// the surface, +Y up), its size in metres. snap: a window dropped there takes exactly that size and angle.
+struct AppSpot {
+    std::string name;
+    float world[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float size[2] = {1.6f, 0.9f};
+    bool snap = false;
+    bool hidden = false;                // (Studio's eye toggle; not saved)
 };
 
 struct HomeSound {
@@ -54,7 +109,9 @@ struct HomeEdits {
     HomeSound sound;
     std::string title;                  // the environment's name ("" = the home's own)
     std::string image;                  // its picture, a file beside this one ("" = a view of it)
-    bool empty() const { return objects.empty() && !sound.any() && title.empty() && image.empty(); }
+    std::vector<TimeKey> timeOfDay;     // how the view is tinted through the day (none: never)
+    std::vector<AppSpot> appSpots;
+    bool empty() const { return objects.empty() && !sound.any() && title.empty() && image.empty() && timeOfDay.empty() && appSpots.empty(); }
 };
 
 // Sound files a background sound can be.
@@ -176,6 +233,8 @@ inline bool saveHomeEdits(const std::string& path, const HomeEdits& e) {
         o << ",\n      \"world\": ";
         mat(x.world);
         if (x.hasVideo) o << ",\n      \"video\": [" << x.video[0] << ", " << x.video[1] << ", " << x.video[2] << "]";
+        if (x.hasHours()) o << ",\n      \"hours\": [" << x.showFrom << ", " << x.showTo << "]";
+        if (x.grab) o << ",\n      \"grab\": [" << x.mass << ", " << x.bounce << "]";
         o << " }";
     }
     o << "\n  ]";
@@ -183,6 +242,25 @@ inline bool saveHomeEdits(const std::string& path, const HomeEdits& e) {
         o << ",\n  \"sound\": { \"file\": " << quote(e.sound.file) << ", \"name\": " << quote(e.sound.name) << ", \"volume\": " << e.sound.volume << ", \"homeVolume\": " << e.sound.homeVolume << " }";
     if (!e.title.empty()) o << ",\n  \"title\": " << quote(e.title);
     if (!e.image.empty()) o << ",\n  \"image\": " << quote(e.image);
+    if (!e.timeOfDay.empty()) {
+        o << ",\n  \"timeOfDay\": [";
+        for (size_t i = 0; i < e.timeOfDay.size(); ++i) {
+            const TimeKey& k = e.timeOfDay[i];
+            o << (i ? ",\n" : "\n") << "    { \"minute\": " << k.minute << ", \"tint\": [" << k.tint[0] << ", " << k.tint[1] << ", " << k.tint[2]
+              << "], \"amount\": " << k.amount << " }";
+        }
+        o << "\n  ]";
+    }
+    if (!e.appSpots.empty()) {
+        o << ",\n  \"appSpots\": [";
+        for (size_t i = 0; i < e.appSpots.size(); ++i) {
+            const AppSpot& a = e.appSpots[i];
+            o << (i ? ",\n" : "\n") << "    { \"name\": " << quote(a.name) << ", \"world\": ";
+            mat(a.world);
+            o << ", \"size\": [" << a.size[0] << ", " << a.size[1] << "], \"snap\": " << (a.snap ? "true" : "false") << " }";
+        }
+        o << "\n  ]";
+    }
     o << "\n}\n";
     // By its UTF-8 name (a narrow path is the ANSI code page on Windows: C:\Users\José\... wasn't found), written
     // beside it and renamed over it once whole: a crash or a full disk midway never leaves a cut-off edits file.
@@ -201,7 +279,31 @@ inline bool saveHomeEdits(const std::string& path, const HomeEdits& e) {
     return true;
 }
 
+namespace home_edits_detail {
+inline bool readHoursInto(Reader& r, ObjectEdit& x) {
+    float h[2];
+    if (!r.floats(h, 2)) return false;
+    if (std::isfinite(h[0]) && std::isfinite(h[1]) && h[0] >= 0 && h[0] < 1440 && h[1] >= 0 && h[1] < 1440) {
+        x.showFrom = static_cast<int>(h[0]);
+        x.showTo = static_cast<int>(h[1]);
+    }
+    return true;
+}
+inline bool readGrabInto(Reader& r, ObjectEdit& x) {
+    float g[2];
+    if (!r.floats(g, 2)) return false;
+    x.grab = true;
+    x.mass = std::isfinite(g[0]) ? std::clamp(g[0], 0.05f, 50.0f) : 1.0f;
+    x.bounce = std::isfinite(g[1]) ? std::clamp(g[1], 0.0f, 0.95f) : 0.3f;
+    return true;
+}
+}  // namespace home_edits_detail
+
 inline bool loadHomeEdits(const std::string& path, HomeEdits& out) {
+    using home_edits_detail::readHoursInto;
+    using home_edits_detail::readGrabInto;
+    auto readHours = [](home_edits_detail::Reader& r, ObjectEdit& x) { return readHoursInto(r, x); };
+    auto readGrab = [](home_edits_detail::Reader& r, ObjectEdit& x) { return readGrabInto(r, x); };
     std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
     if (!f) return false;
     std::stringstream ss;
@@ -237,6 +339,8 @@ inline bool loadHomeEdits(const std::string& path, HomeEdits& out) {
                             : k == "pivot" ? r.floats(x.pivot, 16)
                             : k == "world" ? r.floats(x.world, 16)
                             : k == "video" ? (x.hasVideo = r.floats(x.video, 3))
+                            : k == "hours" ? readHours(r, x)
+                            : k == "grab" ? readGrab(r, x)
                             : r.skip();
                     if (!ok) return false;
                 } while (r.eat(','));
@@ -260,6 +364,50 @@ inline bool loadHomeEdits(const std::string& path, HomeEdits& out) {
                 if (!ok) return false;
             } while (r.eat(','));
             if (!r.eat('}')) return false;
+        } else if (key == "timeOfDay") {
+            if (!r.eat('[')) return false;
+            if (r.eat(']')) continue;
+            do {
+                TimeKey k;
+                if (!r.eat('{')) return false;
+                do {
+                    std::string n;
+                    if (!r.str(n) || !r.eat(':')) return false;
+                    double d = 0;
+                    const bool ok = n == "minute" ? (r.num(d) && (k.minute = std::isnan(d) ? 0 : static_cast<int>(std::clamp(d, 0.0, 1439.0)), true))
+                                  : n == "tint" ? r.floats(k.tint, 3)
+                                  : n == "amount" ? (r.num(d) && (k.amount = std::isnan(d) ? 0.0f : static_cast<float>(std::clamp(d, 0.0, 0.95)), true))
+                                  : r.skip();
+                    if (!ok) return false;
+                } while (r.eat(','));
+                if (!r.eat('}')) return false;
+                for (float& c : k.tint) c = std::isnan(c) ? 0.0f : std::clamp(c, 0.0f, 1.0f);
+                if (out.timeOfDay.size() < 48) out.timeOfDay.push_back(k);
+            } while (r.eat(','));
+            if (!r.eat(']')) return false;
+        } else if (key == "appSpots") {
+            if (!r.eat('[')) return false;
+            if (r.eat(']')) continue;
+            do {
+                AppSpot a;
+                if (!r.eat('{')) return false;
+                do {
+                    std::string n;
+                    if (!r.str(n) || !r.eat(':')) return false;
+                    const bool ok = n == "name" ? r.str(a.name)
+                                  : n == "world" ? r.floats(a.world, 16)
+                                  : n == "size" ? r.floats(a.size, 2)
+                                  : n == "snap" ? r.boolean(a.snap)
+                                  : r.skip();
+                    if (!ok) return false;
+                } while (r.eat(','));
+                if (!r.eat('}')) return false;
+                bool finite = true;
+                for (float v : a.world) finite &= std::isfinite(v);
+                for (float& v : a.size) { finite &= std::isfinite(v); v = std::clamp(v, 0.2f, 8.0f); }
+                if (finite && out.appSpots.size() < 64) out.appSpots.push_back(a);
+            } while (r.eat(','));
+            if (!r.eat(']')) return false;
         } else if (!r.skip()) {
             return false;
         }

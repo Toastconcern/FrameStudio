@@ -102,7 +102,7 @@ int main() {
         ck(l2.seated() == -1 && std::fabs(ex - 1.5f) < 0.05f && std::fabs(ez + 1) < 0.05f && std::fabs(ey - 1.70f) < 0.05f,
            "the stick in a seat dashes you out to its stand-up spot, standing", ex, ey, ez);
     }
-    {   // falling off a small platform (roomscale) in an ordinary home: you fall, then you're back at the spawn
+    {   // stepping off a small platform (roomscale) in an ordinary home: you don't drop through; the floor stays under you
         HomeWorld w2;
         WorldCollider pl; pl.kind = WorldCollider::Mesh; pl.role = WorldCollider::Solid;
         pl.positions = {-1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1}; pl.indices = {0, 2, 1, 0, 3, 2}; w2.colliders.push_back(pl);
@@ -111,10 +111,12 @@ int main() {
         float hd[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1.70f, 0, 1};
         for (int i = 0; i < 10; ++i) l2.update(1.0f / 90, hd);
         hd[12] = 2.5f;                                                   // step off the edge in the room
-        int frames = 0;
         float lowest = 1e9f;
-        while (l2.respawns() == 0 && frames < 900) { l2.update(1.0f / 90, hd); float R[16]; l2.rig(R); lowest = std::min(lowest, R[13]); ++frames; }
-        ck(l2.respawns() == 1 && lowest < -14.0f, "stepping off a platform you fall, and after 15 m you're back at the spawn", frames / 90.0f, lowest);
+        for (int frames = 0; frames < 900; ++frames) { l2.update(1.0f / 90, hd); float R[16]; l2.rig(R); lowest = std::min(lowest, R[13]); }
+        hd[12] = 0;                                                      // and back on
+        for (int i = 0; i < 90; ++i) l2.update(1.0f / 90, hd);
+        float R[16]; l2.rig(R);
+        ck(l2.respawns() == 0 && lowest > -0.01f && std::fabs(R[13]) < 0.01f, "stepping off a platform in the room you don't drop into the floor", lowest, R[13]);
     }
     {   // a home with a gravity zone goes to the gravity walker
         HomeWorld w3;

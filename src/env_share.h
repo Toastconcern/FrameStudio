@@ -101,7 +101,7 @@ struct Motion {
     float velocity[4] = {};               // the rig walking, tracking space of the frame (m/s, xyz)
 };
 
-constexpr uint32_t kStateVersion = 8;     // State::version with a compositor passthrough flag for flat games
+constexpr uint32_t kStateVersion = 9;     // State::version with the windows-behind-the-home mask flag (v8: passthrough flag for flat games)
 struct State {
     uint32_t magic = kMagic, version = kStateVersion;
     std::atomic<uint32_t> latest{0xFFFFFFFFu};   // newest finished slot (0xFFFFFFFF none)
@@ -120,12 +120,16 @@ struct State {
     // of the next's (a resize rewrites the slot the layer is still showing from the old images). See writeSlot().
     std::atomic<uint32_t> seq[kSlots] = {};
     std::atomic<uint32_t> useSteamVrBackground{0}; // temporarily leave SteamVR's environment in place
+    // v9: the frames' alpha is a mask, 1 where the home is in front of one of SteamVR's windows (Settings > Walls hide
+    // windows). The layer then draws the home over the windows there, after them. 0: alpha means nothing.
+    std::atomic<uint32_t> windowMask{0};
 };
 // The Hello stays v6. Each State version adds fields at the end, so the layer can map only
 // the fields the producer included and older layers can still read their original offsets.
 constexpr size_t kStateV5Size = offsetof(State, motion);
 constexpr size_t kStateV6Size = offsetof(State, seq);
 constexpr size_t kStateV7Size = offsetof(State, useSteamVrBackground);
+constexpr size_t kStateV8Size = offsetof(State, windowMask);
 
 // The layer: how much of the State a Frame Home sent may be mapped (0: less than its Hello's version promises, so
 // none), and whether it says how the view moves (v6 Motion). Whether its slots are under sequence counts is known
@@ -138,6 +142,7 @@ inline StateLayout stateLayout(uint32_t helloVersion, uint64_t fileSize) {
     if (fileSize >= need) {
         l.size = need;
         if (l.motion && fileSize >= kStateV7Size) l.size = kStateV7Size;
+        if (l.motion && fileSize >= kStateV8Size) l.size = kStateV8Size;
         if (l.motion && fileSize >= sizeof(State)) l.size = sizeof(State);
     }
     return l;
@@ -149,7 +154,11 @@ inline bool seqlocked(const State* st, size_t mapped) {
 }
 
 inline bool steamVrBackground(const State* st, size_t mapped) {
-    return mapped >= sizeof(State) && st->version >= 8 && st->useSteamVrBackground.load() != 0;
+    return mapped >= kStateV8Size && st->version >= 8 && st->useSteamVrBackground.load() != 0;
+}
+
+inline bool windowMask(const State* st, size_t mapped) {
+    return mapped >= sizeof(State) && st->version >= 9 && st->windowMask.load() != 0;
 }
 
 // Word-by-word relaxed atomic copies of the seqlocked slot data (plain memcpy racing the other process is a data

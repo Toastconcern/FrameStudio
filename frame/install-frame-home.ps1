@@ -2,16 +2,20 @@
 # Frame > Install on Steam Frame. Needs ssh access to the headset (its developer key, or a password) and an ssh
 # client: Windows' own OpenSSH (Settings > Optional features) or Git for Windows'.
 #
-#   powershell -ExecutionPolicy Bypass -File install-frame-home.ps1 [-HostName HOST] [-Uninstall] [environment.fenv | bundle.fbundle ...]
+#   powershell -ExecutionPolicy Bypass -File install-frame-home.ps1 [-HostName HOST] [environment.fenv | bundle.fbundle ...]
+#   powershell -ExecutionPolicy Bypass -File install-frame-home.ps1 [-HostName HOST] -Uninstall [-KeepEnvironments | -DeleteEnvironments]
 #
 # HOST: the headset's ssh address (default "steamos@frame": an entry named frame in ~/.ssh/config, or the headset's
 # name on the network; an IP works too, e.g. steamos@192.168.1.50). Environments (.fenv) given are copied into its
 # selector as well; the first .fenv is the one shown. Bundles (.fbundle) are copied as they are and the headset's
-# Environments panel unpacks them into their environments (they never change the one shown). -Uninstall gives the
-# environment back to SteamVR (files stay).
+# Environments panel unpacks them into their environments (they never change the one shown). -Uninstall removes Frame
+# Home and everything it made from the headset and gives the environment back to SteamVR; it asks whether to keep the
+# environments installed on the headset unless -KeepEnvironments or -DeleteEnvironments says.
 param(
     [string]$HostName = "steamos@frame",
     [switch]$Uninstall,
+    [switch]$KeepEnvironments,
+    [switch]$DeleteEnvironments,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Environments = @()
 )
 $ErrorActionPreference = "Stop"
@@ -30,6 +34,12 @@ function Find-Tool($name) {
 }
 $ssh = Find-Tool "ssh"
 $scp = Find-Tool "scp"
+# remembered as typed, for next time (the .bat files and Frame Studio read it)
+try {
+    $hostDir = Join-Path $env:APPDATA "FrameStudio"
+    New-Item -ItemType Directory -Force $hostDir | Out-Null
+    Set-Content -Path (Join-Path $hostDir "frame-host.txt") -Value $HostName -Encoding ascii
+} catch {}
 if ($HostName -notmatch "@") { $HostName = "steamos@$HostName" }
 
 # The name an environment gets on the headset: lowercase, spaces as dashes, only [a-z0-9._-] (as Studio names them).
@@ -60,8 +70,18 @@ if ($LASTEXITCODE -ne 0) { throw "Can't reach $HostName over ssh (is the headset
 if ("$arch".Trim() -ne "aarch64") { throw "$HostName is a $arch machine, not a Steam Frame" }
 
 if ($Uninstall) {
-    # (never installed from a copy like this one: Frame Home itself puts SteamVR's environment back)
-    & $ssh $HostName "if [ -f frame-home/uninstall.sh ]; then sh frame-home/uninstall.sh uninstall; elif [ -f frame-home/.install/frame/install.sh ]; then sh frame-home/.install/frame/install.sh uninstall; elif [ -x frame-home/bin/frame-home ]; then frame-home/bin/frame-home --uninstall; fi"
+    $keep = if ($DeleteEnvironments) { "all" } elseif ($KeepEnvironments) { "keep" } else { "" }
+    if (-not $keep) {
+        Add-Type -AssemblyName System.Windows.Forms
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "Remove Frame Home from the headset ($HostName)?`r`n`r`nEverything Frame Home put there goes, and SteamVR gets its own environment back.`r`n`r`nKeep the environments installed on the headset?`r`n  Yes: keep them (a reinstall finds them again)`r`n  No: delete them too",
+            "Uninstall Frame Home", [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Question)
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Cancel) { Say "cancelled"; exit 0 }
+        $keep = if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { "keep" } else { "all" }
+    }
+    # (never uninstalled with a copy like this one: the installed Frame Home's own script knows what it put there)
+    & $ssh $HostName "if [ -f frame-home/uninstall.sh ]; then sh frame-home/uninstall.sh uninstall $keep; elif [ -f frame-home/.install/frame/install.sh ]; then sh frame-home/.install/frame/install.sh uninstall $keep; elif [ -x frame-home/bin/frame-home ]; then frame-home/bin/frame-home --uninstall; else echo 'frame-install: Frame Home is not installed on this headset'; fi"
+    if ($LASTEXITCODE -ne 0) { throw "Uninstalling on the headset failed (see above)" }
 } else {
     Say "copying Frame Home"
     & $ssh $HostName "rm -rf frame-home/.install/frame"

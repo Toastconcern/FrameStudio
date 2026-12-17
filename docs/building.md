@@ -1,7 +1,7 @@
 # Building from source
 
 You only need this page if you want to change the code or build a version that isn't on the Releases page. Ready
-builds for every computer are on GitHub (see [getting-started.md](getting-started.md#download)).
+builds for every computer are on GitHub (see [getting-started.md](getting-started.md#install)).
 
 There are two build surfaces:
 
@@ -166,6 +166,22 @@ packaging. The build manifest records compiler/tool versions, dynamic dependenci
 GLIBC/GLIBCXX/CXXABI requirements in `build/frame-home/payload/build-info.txt`; CI keeps it with the payload artifact. Studio can
 bundle a locally built or downloaded payload by setting `FRAME_HOME_PAYLOAD_DIR` to that payload directory. The
 installer ZIP is checked against a Frame Home-only file allowlist before it is published.
+
+## Release and debug versions
+
+Every build is the **release** version unless you ask otherwise: optimised, with no tests. CI's builds and every
+published release are release versions.
+
+The **debug** version is only built by hand. It has debug info, keeps assertions on, is lightly optimised (`-Og`, so
+Frame Home still keeps up in the headset), and builds and runs the tests in `tests_loco/`:
+
+```sh
+sh scripts/build-frame-home.sh --debug           # on the Steam Frame: tests run, then build/frame-home-debug/
+sh scripts/build-studio.sh --debug linux-x64     # Studio + Frame Home for this PC: tests run, then dist/debug/
+```
+
+On GitHub, **Actions > build > Run workflow** with **debug** ticked also builds Frame Home's debug version, runs the
+tests, and uploads it as the `FrameHome-debug` artifact. It never goes into a release.
 
 Studio checks the headset's `fenv-tool version` before **Send to Frame** and warns when the headset cannot open the
 scene format Studio would save.

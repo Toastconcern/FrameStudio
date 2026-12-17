@@ -2,7 +2,9 @@
 # Frame Home installer — runs on the Steam Frame. Frame Studio uploads this folder and runs it over ssh
 # (Frame > Install on Steam Frame); it also works by hand:
 #   sh install.sh               install or update Frame Home and make it the headset's environment
-#   sh install.sh uninstall     remove Frame Home and give the environment back to SteamVR
+#   sh install.sh uninstall     remove Frame Home and everything it made, give the environment back to SteamVR, and
+#                               keep the environments installed (~/frame-home/envs: a reinstall finds them again)
+#   sh install.sh uninstall all   the same, and delete the environments too: nothing of Frame Home is left
 #
 # Frame Home replaces Aurora, SteamVR's own environment: a Vulkan layer in SteamVR's compositor draws your home where
 # Aurora goes (layer/), and frame-home --system renders it; the Environments panel (frame-switcher, started with
@@ -13,6 +15,8 @@ P=$(cd "$(dirname "$0")" && pwd)
 H="$HOME/frame-home"
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/openvr/config"
 MODE="${1:-install}"
+KEEP_ENVS=1
+[ "$MODE" = uninstall ] && case "${2:-keep}" in all|delete|--all|--delete-environments) KEEP_ENVS=0 ;; esac
 say() { echo "frame-install: $*"; }
 
 # Save the original settings once. With SteamVR stopped, use its config files for registration and restoration.
@@ -57,6 +61,18 @@ if mode == 'install':
         values['steamvr'] = steamvr
         save(settings, values)
     save(autolaunch, {'autolaunch': True, 'last_launch_time': '0'})
+elif mode == 'purge':
+    # What SteamVR keeps about Frame Home's own apps (framehome.switcher, framehome.environment, ...): their per-app
+    # settings sections and app configs. (SteamVR stopped, or it writes them back when it next saves.)
+    # and its own section, "framehome" (app spots, the dashboard's carried window, layouts)
+    changed = False
+    for key in [k for k in values if k == 'framehome' or k.startswith('framehome.')]:
+        values.pop(key); changed = True
+    if changed: save(settings, values)
+    folder = os.path.join(cfg, 'vrappconfig')
+    if os.path.isdir(folder):
+        for name in os.listdir(folder):
+            if name.startswith('framehome.'): os.unlink(os.path.join(folder, name))
 else:
     keep = [path for path in paths if path not in manifests]
     if paths != keep:
@@ -97,7 +113,49 @@ if [ "$MODE" = uninstall ]; then
     if ! pgrep -x vrcompositor >/dev/null; then rm -f "$H/layer/off" || exit 1; fi
     rm -f "$H/layer/steamvr" "$H/steamvr-environment-before.json" "$H/uninstall.sh" || exit 1
     rm -rf "$H/.install/frame" || exit 1
-    say "Frame Home uninstalled. Restart SteamVR if the old environment is still visible."
+    [ -d "$H/driver/framehome" ] && /opt/steamvr/bin/vrpathreg.sh removedriver "$H/driver/framehome" >/dev/null 2>&1
+    rm -rf "$H/driver" || exit 1
+    configure purge || say "couldn't clear Frame Home's SteamVR app settings (left as they are)"
+
+    # The dashboard patch (SteamVR's float-in-world windows on the world anchor): a root boot service and a bind mount,
+    # so it needs sudo. Done here when sudo needs no password or there's a terminal to type it in; else the command.
+    PATCH_NOTE=""
+    KEEP_PATCHER=0
+    if [ -f /etc/systemd/system/framehome-dashboard.service ] || grep -q "$H/steamvr-dashboard" /proc/self/mountinfo 2>/dev/null; then
+        PATCHER="$H/patch-steamvr-dashboard.py"
+        [ -f "$PATCHER" ] || PATCHER="$P/patch-steamvr-dashboard.py"
+        if [ -f "$PATCHER" ] && { sudo -n true 2>/dev/null || [ -t 0 ]; } && sudo python3 "$PATCHER" restore; then
+            :
+        else
+            PATCH_NOTE=" The SteamVR dashboard patch needs sudo to remove: on the headset run sudo python3 ~/frame-home/patch-steamvr-dashboard.py restore"
+            KEEP_PATCHER=1   # (kept, so that command still works)
+        fi
+    fi
+
+    # Everything else Frame Home made: settings, logs, caches, thumbnails, downloads, its controls, and the shared
+    # pages and socket it talks through.
+    rm -rf "$HOME/.cache/frame-home" 2>/dev/null
+    rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/applications/frame-home.desktop"
+    command -v kbuildsycoca6 >/dev/null 2>&1 && (kbuildsycoca6 >/dev/null 2>&1 &)
+    rm -f /dev/shm/framehome-anchor /dev/shm/framehome-sticks "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/framehome-env.sock" 2>/dev/null
+    [ -O /tmp/frame-gpu.lock ] && rm -f /tmp/frame-gpu.lock
+    if [ -n "${HOME:-}" ] && [ -d "$H" ] && [ "$H" = "$HOME/frame-home" ]; then
+        for item in "$H"/* "$H"/.[!.]* "$H"/..?*; do
+            [ -e "$item" ] || [ -L "$item" ] || continue
+            case "$(basename "$item")" in
+                envs) [ "$KEEP_ENVS" = 1 ] && continue ;;
+                patch-steamvr-dashboard.py) [ "$KEEP_PATCHER" = 1 ] && continue ;;
+            esac
+            rm -rf "$item" || say "couldn't remove $item"
+        done
+        rmdir "$H" 2>/dev/null || :
+    fi
+    if [ "$KEEP_ENVS" = 1 ] && [ -d "$H/envs" ]; then
+        n=$(ls "$H"/envs/*.fenv 2>/dev/null | wc -l | tr -d ' ')
+        say "Frame Home uninstalled; your $n environment(s) stay in ~/frame-home/envs. Restart SteamVR if the old environment is still visible.$PATCH_NOTE"
+    else
+        say "Frame Home and everything it made are removed. Restart SteamVR if the old environment is still visible.$PATCH_NOTE"
+    fi
     exit 0
 fi
 
@@ -133,6 +191,34 @@ done
 # Which Frame Home this is ("v0.2.3"): the panel shows it and tells the environments made with another one apart. A
 # file of its own, not in the programs: the update check's hash of them stays the same from release to release.
 if [ -f "$P/version.txt" ]; then cp -f "$P/version.txt" "$H/version.txt"; else rm -f "$H/version.txt"; fi
+# Setup in Desktop Mode's app menu: "Frame Home" (manage.sh: open the environments, turn it off, uninstall)
+if [ -f "$P/manage.sh" ]; then
+    cp -f "$P/manage.sh" "$H/manage.sh"
+    [ -f "$P/frame-home.png" ] && cp -f "$P/frame-home.png" "$H/frame-home.png"
+    APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$APPS" && cat > "$APPS/frame-home.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Frame Home
+Comment=Your environments for SteamVR: open them, turn Frame Home off, or uninstall it
+Exec=sh "$H/manage.sh"
+Icon=$H/frame-home.png
+Terminal=false
+Categories=Settings;
+DESKTOP
+    command -v kbuildsycoca6 >/dev/null 2>&1 && (kbuildsycoca6 >/dev/null 2>&1 &)
+fi
+# The dashboard patch's script (applied by hand with sudo: sudo python3 ~/frame-home/patch-steamvr-dashboard.py)
+[ -f "$P/patch-steamvr-dashboard.py" ] && cp -f "$P/patch-steamvr-dashboard.py" "$H/patch-steamvr-dashboard.py"
+# The framehome SteamVR driver (world anchor for SteamVR's float-in-world windows), registered for this user only.
+if [ -f "$P/driver/framehome/driver.vrdrivermanifest" ]; then
+    mkdir -p "$H/driver/framehome/bin/linuxarm64" || exit 1
+    cp -f "$P/driver/framehome/driver.vrdrivermanifest" "$H/driver/framehome/" &&
+    rm -rf "$H/driver/framehome/resources" && cp -r "$P/driver/framehome/resources" "$H/driver/framehome/" &&
+    cp -f "$P/driver/framehome/bin/linuxarm64/driver_framehome.so" "$H/driver/framehome/bin/linuxarm64/.driver_framehome.so.new" &&
+    mv -f "$H/driver/framehome/bin/linuxarm64/.driver_framehome.so.new" "$H/driver/framehome/bin/linuxarm64/driver_framehome.so" || { say "couldn't install the SteamVR driver"; exit 1; }
+    /opt/steamvr/bin/vrpathreg.sh adddriver "$H/driver/framehome" >/dev/null 2>&1 || say "couldn't register the SteamVR driver"
+fi
 # The compositor layer and its shader (renamed over the old ones: a running compositor keeps its copy).
 layerChanged=0
 if [ -f "$P/layer/libframe_home_layer.so" ]; then

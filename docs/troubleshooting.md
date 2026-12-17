@@ -25,7 +25,7 @@ Studio needs a GPU with Vulkan 1.2.
 - **macOS:** Vulkan runs on Metal through MoltenVK. The release builds carry it inside the app. If you built the app
   yourself without MoltenVK, see [building.md](building.md#macos-prerequisites). The first time, right-click the app
   and choose **Open** (the app is not signed).
-- **Linux:** Studio needs an X11 desktop or XWayland. Start it from a terminal to see whether it starts at all, then
+- **Linux:** Studio runs on Wayland or X11 (`FRAME_STUDIO_X11=1` forces X11). Start it from a terminal to see whether it starts at all, then
   look at `studio.log`.
 
 If Studio starts but says it couldn't start Vulkan, the message names the `studio.log` file. Its last lines say why.
@@ -88,7 +88,7 @@ window.
 | "Copying ... failed" | The network dropped, or the headset is full. Check free space with `ssh frame df -h ~`. |
 
 If it still fails, look at the logs (below) and try installing on the headset itself
-([install-frame-home.md](install-frame-home.md#way-3-directly-on-the-headset)).
+([install-frame-home.md](install-frame-home.md#on-the-headset)).
 
 ## SteamVR's environment is back
 
@@ -112,7 +112,7 @@ order:
 4. **Install again.** It replaces the programs and the layer, clears the off switch and restarts what's needed.
 
 If the headset's environment breaks after an update, create the off file to get SteamVR's environment back at once:
-`ssh frame touch ~/frame-home/layer/off`. See [install-frame-home.md](install-frame-home.md#the-emergency-off-switch).
+`ssh frame touch ~/frame-home/layer/off`. See [install-frame-home.md](install-frame-home.md#if-something-goes-wrong).
 
 ## Stutter
 

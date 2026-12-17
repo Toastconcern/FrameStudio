@@ -114,6 +114,11 @@ public:
     bool meshDynamic(size_t i) const { return meshes_[i].dynamic; }
     // The home isn't on screen (faded out, nobody looking): textures stream in big steps.
     void setUploadsUnseen(bool unseen) { uploadsUnseen_ = unseen; }
+    // What this renderer holds in GPU memory, by kind, into the log (when: what just happened).
+    void logMemory(const char* when);
+    // Set before loading: once a home is up, its textures' compressed copies in RAM are freed (the GPU holds them).
+    // Only where the scene is never uploaded again (Frame Home: each home is parsed afresh); Studio keeps them.
+    bool releaseSources = false;
     void setMeshVisible(size_t i, bool visible) {
         if (meshes_[i].visible != visible && meshes_[i].batch >= 0) batches_[meshes_[i].batch].active = false;   // (its parts drawn one by one again)
         meshes_[i].visible = visible;
@@ -131,11 +136,20 @@ public:
     //  - setStaticGuide: what stays put for many frames (the walkable area, debug_geom.h's world layer). Uploaded once
     //    into video memory. Waits for the GPU when it replaces geometry (a hitch), so not for every frame.
     void setGuide(const std::vector<GuideVertex>& tris) { guideVerts_ = tris; }
+    // A colour laid over the whole view (time of day: a night's dark blue, a sunset's orange): rgb, and how much of it
+    // (0 none .. 0.95). Drawn last, in front of everything, as a sheet just past the near plane.
+    void setScreenTint(const float rgba[4]) { for (int i = 0; i < 4; ++i) screenTint_[i] = rgba[i]; }
     //    xray: how many of its first vertices also show faintly where the home is in front (the rest only where nothing is).
     void setStaticGuide(const std::vector<GuideVertex>& tris, size_t xray = static_cast<size_t>(-1));
     // System mode: frames recorded while the GPU finishes the one before (see render()). FH_NO_EARLY_RECORD=1: never.
     void setEarlyRecord(bool on) { earlyRecord_ = on; }
     bool guideAvailable() const { return guide_.visible != VK_NULL_HANDLE; }
+    // Walls hiding SteamVR's windows (Settings > Walls hide windows): the frame's alpha becomes a mask, 1 where the home
+    // is in front of one of these quads (the windows, world space), 0 everywhere else; the compositor layer draws the home
+    // again over the windows there. Off ({} and false): the alpha is left as the home made it. windowMaskAvailable():
+    // the pipelines for it were built.
+    void setWindowMask(const std::vector<GuideVertex>& quads, bool on) { maskVerts_ = quads; maskOn_ = on; }
+    bool windowMaskAvailable() const { return guide_.mask != VK_NULL_HANDLE && guide_.maskClear != VK_NULL_HANDLE; }
     const std::string& meshProgram(size_t i) const { return programs_[meshes_[i].program].path; }
     // Gaussian splats (hsl_renderer_splat.cpp): the scene's splat objects (HslScene::splats) go to the GPU once its meshes
     // are in (loadStep), and draw after the solid meshes and the sky, before the see-through ones, each blended back to
@@ -217,6 +231,8 @@ public:
     // Performance options, set before init() (Frame Home / Studio settings):
     int msaa = 4;                         // samples: 1, 2, 4 or 8 (the largest the GPU has up to this)
     float anisotropy = 4;                 // texture filtering, 1..16 (clamped to the GPU's limit)
+    float lodBias = 0;                    // texture detail: below 0 keeps finer mip levels further off (sharper)
+    bool sampleShading = false;           // with MSAA: each sample shaded on its own (no shimmer; costlier)
     // Foveated rendering: full detail where you look, coarser toward the edges (VK_EXT_fragment_density_map with
     // VK_QCOM_fragment_density_map_offset to move it each frame). Used only when the GPU has both.
     bool foveation = false;
@@ -239,13 +255,14 @@ private:
     struct Buffer { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void* mapped = nullptr; VkDeviceSize size = 0;
                     VkDeviceSize memOffset = 0, memSize = 0; bool pooled = false; };
     struct Image  { VkImage image = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE;
-                    VkDeviceSize memOffset = 0, memSize = 0; bool pooled = false; };
+                    VkDeviceSize memOffset = 0, memSize = 0; bool pooled = false; bool lazy = false; };
     // Suballocation, as Dawn (HSR Studio's WebGPU) does it: thousands of small vkAllocateMemory calls make the
     // Windows video memory manager stall the queue for seconds. Buffers and images keep separate blocks.
     struct MemBlock { VkDeviceMemory mem = VK_NULL_HANDLE; VkDeviceSize size = 0; uint32_t type = 0; bool linear = false;
                       void* mapped = nullptr; std::map<VkDeviceSize, VkDeviceSize> free; };
     struct MemRange { VkDeviceMemory mem = VK_NULL_HANDLE; VkDeviceSize offset = 0, size = 0; void* mapped = nullptr; bool pooled = false; };
     std::vector<MemBlock> blocks_;
+    std::map<VkDeviceMemory, VkDeviceSize> dedicated_;   // allocMemory's own allocations, live (logMemory)
     std::mutex allocMutex_;
     MemRange allocMemory(const VkMemoryRequirements& req, uint32_t type, bool linear, bool map);
     void freeMemory(VkDeviceMemory mem, VkDeviceSize offset, VkDeviceSize size, bool pooled, bool mapped);
@@ -287,7 +304,11 @@ private:
         int sceneIndex = -1;
         bool visible = true;
         Buffer vbo, ibo;
+        bool idx16 = false;                 // ibo holds 16-bit indices (createIndexBuffer)
         uint32_t indexCount = 0;
+        Buffer edgeIbo;                             // Wireframe view: its unique edges (two indices each), made when shown
+        uint32_t edgeCount = 0;
+        bool edgesTried = false;
         std::vector<Image> images;
         std::vector<Buffer> ubos;
         VkDescriptorSet set2 = VK_NULL_HANDLE;
@@ -342,6 +363,7 @@ private:
     // Vulkan plumbing
     uint32_t memoryType(uint32_t bits, VkMemoryPropertyFlags flags);
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool hostVisible);
+    Buffer createIndexBuffer(const std::vector<u32>& idx, bool& is16);
     Buffer createDeviceBuffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage);
     void destroy(Buffer& b);
     void destroy(Image& i);
@@ -480,14 +502,21 @@ private:
     struct Guide {
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline visible = VK_NULL_HANDLE, hidden = VK_NULL_HANDLE;
+        VkPipeline maskClear = VK_NULL_HANDLE, mask = VK_NULL_HANDLE;   // the windows' mask: alpha only (setWindowMask)
         Buffer vbo[2];                              // per command buffer: one is written while the other may be read
+        Buffer maskVbo[2];
         Buffer staticVbo;                           // setStaticGuide's, in video memory
         uint32_t staticVertexCount = 0, staticXrayCount = 0;
     } guide_;
     std::vector<GuideVertex> guideVerts_;
+    std::vector<GuideVertex> maskVerts_, maskAll_;   // setWindowMask's quads; this frame's (the clearing sheet first)
+    bool maskOn_ = false;
+    std::vector<GuideVertex> guideTinted_;   // (drawGuide: the guide and the time-of-day tint, one buffer kept between frames)
+    float screenTint_[4] = {0, 0, 0, 0};
     void createGuidePipelines();
     void destroyGuide();
     void drawGuide(const EyeView eyes[2]);
+    void drawWindowMask(const EyeView eyes[2]);
     // Splat objects (hsl_renderer_splat.cpp, splat_spirv.h): per object its splats (32 bytes each: centre, covariance
     // as halves, colour) in video memory, and per command buffer an order buffer and its matrices (host-visible: written
     // while the other command buffer may still be read).
@@ -519,7 +548,10 @@ private:
     void destroySelection();
     // Debug views (setDebugView): one pipeline per vertex layout and mode, and the draws' matrices and colours in
     // one host-visible buffer (indexed by firstInstance), rewritten each frame after the fence.
-    enum DebugMode { kDbgSolid = 0, kDbgTint, kDbgWire, kDbgAdd };
+    // kDbgEdges: the mesh's own unique edges (edgeIbo) as a line list; kDbgWire, every triangle's outline (polygon
+    // mode LINE), is the fallback. On the Frame's GPU the polygon mode cost 6-10 ms a frame in a big home.
+    enum DebugMode { kDbgSolid = 0, kDbgTint, kDbgWire, kDbgAdd, kDbgEdges };
+    void buildWireEdges();
     struct Debug {
         VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -568,6 +600,7 @@ private:
     float maxAniso_ = 1;
     uint32_t maxImageDim_ = 4096, maxCubeDim_ = 4096;   // the GPU's limits: larger sizes from a file are refused
     bool anisotropy_ = false;
+    bool sampleRateShading_ = false;
     uint32_t width_ = 0, height_ = 0;
 
     VkRenderPass renderPass_ = VK_NULL_HANDLE;
@@ -600,6 +633,11 @@ private:
     Buffer globals_, lightUniforms_, lightItems_, lightGrid_;
     uint32_t globalsSize_ = 1024;
     std::vector<spv::Member> globalMembers_;
+    // Each eye's values kept apart (issue #6): every per-eye field of the globals, worked out once from its name and
+    // size when the globals' members change: what it holds, and which eye's value goes there (a two-eye array: both).
+    struct EyeField { int what; uint32_t offset; int eye; bool both; };   // what: 0 clip, 1 sky clip, 2 view, 3 camera
+    std::vector<EyeField> eyeFields_;
+    bool eyeFieldsStale_ = true;
 
     std::vector<Program> programs_;
     std::map<std::string, int> programIndex_;
@@ -623,7 +661,17 @@ private:
     PreparedTex prepareTexture(const void* pixels, uint32_t w, uint32_t h, VkFormat fmt, bool ownStaging = true);
     // One persistent upload buffer, reused every frame (as WebGPU's writeTexture does): per-texture staging
     // allocations made Windows page memory in and out and held the GPU queue for seconds.
-    static constexpr VkDeviceSize kRingSize = 256ull << 20;
+    static constexpr VkDeviceSize kRingSize = 64ull << 20;   // (a frame's uploads at most; bigger ones get their own staging)
+    static constexpr VkDeviceSize kRingStart = 4ull << 20;   // (its size to begin with: ringFits)
+    bool ringFits(VkDeviceSize at, VkDeviceSize bytes);
+    VkImageCreateFlags resolveFlags_ = 0;
+    VkImageCreateFlags subFlags_ = 0;
+    void createSubImage();
+    void writeFovSource();
+    void createResolveImage();
+    void createMainFramebuffer();
+    void createFovFramebuffer();
+    void ensureResolve();
     // Video screens' pictures: each its own image (one of its mesh's images), and the frame waiting to go up.
     struct VideoTex { Image img; uint32_t w = 0, h = 0; std::vector<u8> next; bool dirty = false; };
     std::vector<VideoTex> videos_;
@@ -658,6 +706,9 @@ private:
     bool slotPending_ = false;                                  // textureFor queued one: uploadMesh records the slot
     TexKey pendingKey_{};
     std::vector<std::shared_ptr<const TexSource>> keepAlive_;
+    std::vector<std::shared_ptr<const TexSource>> uploadedSrc_;   // (this load's textures on the GPU whole: releaseSources)
+    size_t releasedCount_ = 0, releasedBytes_ = 0;
+    void releaseSource(const TexSource* t);
     std::deque<TexJob> jobs_;
     std::vector<TexDone> done_;
     std::mutex jobMutex_;

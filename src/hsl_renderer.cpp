@@ -85,6 +85,27 @@ std::string lower(std::string s) {
 }
 bool has(const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; }
 
+// A per-eye field of the frame globals, from its (lower-case) name: what it holds (0 clip from world, 1 the sky's,
+// 2 view from world, 3 the camera's position; -1 none) and, for a field of one eye, which: the name around it says
+// (clipFromWorld1, clipFromWorldRight, rightClipFromWorld, ..._r: the right eye; else the left).
+int eyeFieldOf(const std::string& n, int& eye) {
+    static const char* const kBase[] = {"skyboxclipfromworld", "clipfromworld", "viewfromworld", "worldcamerapos"};
+    static const int kWhat[] = {1, 0, 2, 3};
+    for (int i = 0; i < 4; ++i) {
+        const size_t at = n.find(kBase[i]);
+        if (at == std::string::npos) continue;
+        if (i == 1 && n.find("skybox") != std::string::npos) continue;
+        std::string after = n.substr(at + std::strlen(kBase[i])), before = n.substr(0, at);
+        while (!after.empty() && after[0] == '_') after.erase(0, 1);
+        while (!before.empty() && before.back() == '_') before.pop_back();
+        auto ends = [](const std::string& s, const char* e) { const size_t k = std::strlen(e); return s.size() >= k && s.compare(s.size() - k, k, e) == 0; };
+        const bool right = after == "1" || after == "r" || after.rfind("right", 0) == 0 || ends(before, "right") || before == "r";
+        eye = right ? 1 : 0;
+        return kWhat[i];
+    }
+    return -1;
+}
+
 float fromHalf(uint16_t h) {
     const uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
     uint32_t bits;
@@ -203,7 +224,12 @@ uint32_t HslRenderer::hostMemoryType(uint32_t bits) {
 }
 
 HslRenderer::MemRange HslRenderer::allocMemory(const VkMemoryRequirements& req, uint32_t type, bool linear, bool map) {
-    static constexpr VkDeviceSize kBlock = 256ull << 20, kDedicated = 128ull << 20;
+    // Blocks start small and grow by half of what that kind already holds (8, 8, 8, 16, 16, 32 ... up to 64 MB): what
+    // stands empty at the end of the last block stays under about a third (on the headset, GPU memory is the same
+    // RAM everything else uses). (A block made bigger only to hold something: that's most of a block wasted.)
+    static constexpr VkDeviceSize kFirstBlock = 8ull << 20, kBlock = 64ull << 20, kDedicated = 8ull << 20;
+    // (8 MB and up: an allocation of its own, exactly its size, given back whole when freed: a 2K or 4K texture, the
+    // upload ring, render targets)
     MemRange r;
     if (req.size >= kDedicated) {                // big render targets / 4K textures: their own allocation
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -211,6 +237,7 @@ HslRenderer::MemRange HslRenderer::allocMemory(const VkMemoryRequirements& req, 
         ai.memoryTypeIndex = type;
         const auto t0 = std::chrono::steady_clock::now();
         if (vkAllocateMemory(device_, &ai, nullptr, &r.mem) != VK_SUCCESS) return MemRange{};
+        { std::lock_guard<std::mutex> l(allocMutex_); dedicated_[r.mem] = req.size; }
         LOG("dedicated %.1f MB: %.1f ms", req.size / 1048576.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         ++g_allocCount;
         r.size = req.size;
@@ -239,22 +266,60 @@ HslRenderer::MemRange HslRenderer::allocMemory(const VkMemoryRequirements& req, 
     for (MemBlock& b : blocks_)
         if (b.type == type && b.linear == linear && (b.mapped != nullptr) == map && take(b)) return r;
     MemBlock nb;
+    // (mapped buffers: a few small uniform buffers for good, and staging while a home loads, freed after; their
+    // first block, the one kept, is just big enough for the former)
+    const VkDeviceSize first = map ? (4ull << 20) : kFirstBlock;
+    VkDeviceSize held = 0;
+    for (const MemBlock& b : blocks_)
+        if (b.type == type && b.linear == linear && (b.mapped != nullptr) == map) held += b.size;
+    VkDeviceSize blockSize = first;
+    while (blockSize * 2 <= std::min(held / 2, kBlock)) blockSize *= 2;
+    while (blockSize < req.size + align) blockSize *= 2;   // (below kDedicated: one step at most)
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = kBlock;
+    ai.allocationSize = blockSize;
     ai.memoryTypeIndex = type;
     const auto t0 = std::chrono::steady_clock::now();
     if (vkAllocateMemory(device_, &ai, nullptr, &nb.mem) != VK_SUCCESS) return MemRange{};
-    LOG("memory block %zu: type %u %s, %.1f ms", blocks_.size(), type, linear ? "buffers" : "images",
+    LOG("memory block %zu: type %u %s, %.0f MB, %.1f ms", blocks_.size(), type, linear ? "buffers" : "images", blockSize / 1048576.0,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     ++g_allocCount;
-    nb.size = kBlock;
+    nb.size = blockSize;
     nb.type = type;
     nb.linear = linear;
     if (map) vkMapMemory(device_, nb.mem, 0, VK_WHOLE_SIZE, 0, &nb.mapped);
-    nb.free[0] = kBlock;
+    nb.free[0] = blockSize;
     blocks_.push_back(std::move(nb));
     take(blocks_.back());
     return r;
+}
+
+void HslRenderer::logMemory(const char* when) {
+    double poolImg = 0, poolImgUsed = 0, poolBuf = 0, poolBufUsed = 0, poolMap = 0, poolMapUsed = 0, own = 0;
+    {
+        std::lock_guard<std::mutex> l(allocMutex_);
+        for (const MemBlock& b : blocks_) {
+            VkDeviceSize freeBytes = 0;
+            for (const auto& f : b.free) freeBytes += f.second;
+            double& total = b.mapped ? poolMap : b.linear ? poolBuf : poolImg;
+            double& used = b.mapped ? poolMapUsed : b.linear ? poolBufUsed : poolImgUsed;
+            total += static_cast<double>(b.size); used += static_cast<double>(b.size - freeBytes);
+        }
+        for (const auto& d : dedicated_) own += static_cast<double>(d.second);
+    }
+    std::string targets;
+    double targetBytes = 0;
+    auto target = [&](const char* name, const Image& i) {
+        if (!i.image) return;
+        char t[96];
+        std::snprintf(t, sizeof t, "%s%s %.0f%s", targets.empty() ? "" : ", ", name, i.memSize / 1048576.0, i.lazy ? " (lazy: on-chip)" : "");
+        targets += t;
+        if (!i.lazy) targetBytes += static_cast<double>(i.memSize);
+    };
+    target("msaa", colorMs_); target("depth", depth_); target("resolve", resolve_); target("subsampled", sub_); target("density", fdm_);
+    const double MB = 1048576.0;
+    LOG("GPU memory (%s): textures/images %.0f of %.0f MB in pools, buffers %.0f of %.0f, mapped buffers %.0f of %.0f; "
+        "own allocations %.0f MB (upload ring, big textures); targets %.0f MB [%s]",
+        when, poolImgUsed / MB, poolImg / MB, poolBufUsed / MB, poolBuf / MB, poolMapUsed / MB, poolMap / MB, own / MB, targetBytes / MB, targets.c_str());
 }
 
 void HslRenderer::freeMemory(VkDeviceMemory mem, VkDeviceSize offset, VkDeviceSize size, bool pooled, bool mapped) {
@@ -263,6 +328,7 @@ void HslRenderer::freeMemory(VkDeviceMemory mem, VkDeviceSize offset, VkDeviceSi
         if (mapped) vkUnmapMemory(device_, mem);
         vkFreeMemory(device_, mem, nullptr);
         --g_allocCount;
+        { std::lock_guard<std::mutex> l(allocMutex_); dedicated_.erase(mem); }
         return;
     }
     std::lock_guard<std::mutex> l(allocMutex_);
@@ -273,11 +339,24 @@ void HslRenderer::freeMemory(VkDeviceMemory mem, VkDeviceSize offset, VkDeviceSi
             size += next->second;
             next = b.free.erase(next);
         }
+        bool joined = false;
         if (next != b.free.begin()) {                                     // and the range before
             auto prev = std::prev(next);
-            if (prev->first + prev->second == offset) { prev->second += size; return; }
+            if (prev->first + prev->second == offset) { prev->second += size; size = prev->second; offset = prev->first; joined = true; }
         }
-        b.free[offset] = size;
+        if (!joined) b.free[offset] = size;
+        // Empty again (a home unloaded): given back, unless it's the first of its kind (kept for the next home).
+        if (offset == 0 && size == b.size) {
+            const bool first = std::none_of(blocks_.begin(), blocks_.end(), [&](const MemBlock& o) {
+                return &o < &b && o.type == b.type && o.linear == b.linear && (o.mapped != nullptr) == (b.mapped != nullptr);
+            });
+            if (!first) {
+                if (b.mapped) vkUnmapMemory(device_, b.mem);
+                vkFreeMemory(device_, b.mem, nullptr);
+                --g_allocCount;
+                blocks_.erase(blocks_.begin() + (&b - blocks_.data()));
+            }
+        }
         return;
     }
 }
@@ -305,8 +384,21 @@ HslRenderer::Buffer HslRenderer::createBuffer(VkDeviceSize size, VkBufferUsageFl
         destroy(b);
         return Buffer{};
     }
-    if (hostVisible) std::memset(b.mapped, 0, static_cast<size_t>(size));
+    // (zeroed, except staging: always written before it's read, and zeroing a big one makes every page of it resident)
+    if (hostVisible && usage != VK_BUFFER_USAGE_TRANSFER_SRC_BIT) std::memset(b.mapped, 0, static_cast<size_t>(size));
     return b;
+}
+
+// An index buffer: 16-bit when every index fits (half the memory, and half what the GPU reads for each triangle;
+// a mobile GPU's bandwidth is what it's short of), else 32-bit. FH_INDEX32=1: always 32-bit (A/B).
+HslRenderer::Buffer HslRenderer::createIndexBuffer(const std::vector<u32>& idx, bool& is16) {
+    static const bool only32 = std::getenv("FH_INDEX32") != nullptr;
+    u32 top = 0;
+    for (u32 i : idx) top = std::max(top, i);
+    is16 = !only32 && top < 0xFFFFu;   // (0xFFFF itself left out: primitive restart's index)
+    if (!is16) return createDeviceBuffer(idx.data(), idx.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    const std::vector<uint16_t> small(idx.begin(), idx.end());
+    return createDeviceBuffer(small.data(), small.size() * 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
 }
 
 HslRenderer::Buffer HslRenderer::createDeviceBuffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage) {
@@ -330,6 +422,22 @@ void HslRenderer::destroy(Buffer& b) {
 }
 
 // A staging buffer an upload still reads: freed now, or (recorded into the frame) once that frame is done.
+// Room in the upload ring for bytes at offset at. It starts small (on the headset only the foveation map goes through
+// it, a few KB: its textures upload whole, with their own staging) and grows, up to kRingSize, the first time a frame
+// needs more (a video's frames, textures decoded here). Only at the start of a frame's uploads, inside the frame:
+// the old ring is freed once the GPU is done with that frame.
+bool HslRenderer::ringFits(VkDeviceSize at, VkDeviceSize bytes) {
+    if (ring_.mapped && at + bytes <= ring_.size) return true;
+    if (bytes > kRingSize || ringHead_ != 0 || !recordInto_) return false;
+    VkDeviceSize want = kRingStart;
+    while (want < bytes) want *= 2;
+    want = std::min(want, kRingSize);
+    retire(ring_);
+    ring_ = createBuffer(want, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    LOG("upload ring: %.0f MB now", want / 1048576.0);
+    return ring_.mapped != nullptr;
+}
+
 void HslRenderer::retire(Buffer& b) {
     if (recordInto_ && recordInto_ == loadCmd_) { loadStaging_.push_back(b); loadStaged_ += b.size; }
     else if (recordInto_) frameStaging_.push_back(b);
@@ -484,6 +592,7 @@ HslRenderer::Image HslRenderer::createImage2D(uint32_t w, uint32_t h, uint32_t l
         vkGetPhysicalDeviceMemoryProperties(physical_, &mp);
         if (mp.memoryTypes[lz].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) { type = lz; lazy = true; }
     }
+    img.lazy = lazy;
     if (lazy || (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};   // render targets: their own memory
         ai.allocationSize = req.size;
@@ -622,7 +731,7 @@ void HslRenderer::pumpVideos() {
     for (VideoTex& v : videos_) {
         if (!v.dirty || !ring_.mapped) continue;
         const VkDeviceSize bytes = v.next.size(), at = (ringHead_ + 255) & ~VkDeviceSize(255);
-        if (at + bytes > kRingSize) continue;
+        if (!ringFits(at, bytes)) continue;
         std::memcpy(static_cast<u8*>(ring_.mapped) + at, v.next.data(), static_cast<size_t>(bytes));
         ringHead_ = at + bytes;
         imageBarrier(cmd_, v.img.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -858,7 +967,12 @@ bool HslRenderer::init(uint32_t eyeWidth, uint32_t eyeHeight) {
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f11;
     vkGetPhysicalDeviceFeatures2(physical_, &f2);
+    // ...but never GPU addresses: with them a shader (and an environment brings its own) could reach any memory the
+    // GPU maps. Nothing here uses them; spv_check.h refuses shaders that ask.
+    f12.bufferDeviceAddress = f12.bufferDeviceAddressCaptureReplay = f12.bufferDeviceAddressMultiDevice = VK_FALSE;
+    f11.variablePointers = f11.variablePointersStorageBuffer = VK_FALSE;
     anisotropy_ = f2.features.samplerAnisotropy == VK_TRUE;
+    sampleRateShading_ = f2.features.sampleRateShading == VK_TRUE;
     wireOk_ = f2.features.fillModeNonSolid == VK_TRUE;   // (every feature the device has is enabled with f2)
     // Tile-based GPUs (Qualcomm, Arm, Imagination, Apple) shade after all draws are binned: a timestamp around one
     // draw sees only its binning, so the Cost view measures them by drawing a mesh twice instead.
@@ -912,13 +1026,18 @@ bool HslRenderer::init(uint32_t eyeWidth, uint32_t eyeHeight) {
 
     std::vector<const char*> dext;
     for (auto& e : deviceExtensions) dext.push_back(e.c_str());
+    const char* globalPriority = nullptr;   // a GPU queue ahead of other apps' (a flat game's), behind the compositor's
     {   // a portability device (MoltenVK) must say it knows it is one
         uint32_t n = 0;
         vkEnumerateDeviceExtensionProperties(physical_, nullptr, &n, nullptr);
         std::vector<VkExtensionProperties> have(n);
         vkEnumerateDeviceExtensionProperties(physical_, nullptr, &n, have.data());
-        for (const VkExtensionProperties& e : have)
+        for (const VkExtensionProperties& e : have) {
             if (!std::strcmp(e.extensionName, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
+            if (!std::strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)) globalPriority = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
+            else if (!std::strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) && !globalPriority)
+                globalPriority = VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME;
+        }
     }
     if (astcHdr_) dext.push_back(VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME);
     if (fdmOn_) dext.push_back(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
@@ -987,7 +1106,26 @@ bool HslRenderer::init(uint32_t eyeWidth, uint32_t eyeHeight) {
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = static_cast<uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
-    if (!VK_OK(vkCreateDevice(physical_, &dci, nullptr, &device_))) return false;
+    // The home's frames go ahead of a game's on the GPU (High: the compositor's own stays ahead of both), so a game
+    // in a window can't make the world late. Refused (not permitted), the device is made at the normal priority.
+    VkDeviceQueueGlobalPriorityCreateInfoKHR gp = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+    gp.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+    if (globalPriority && !std::getenv("FH_NORMAL_PRIORITY")) {
+        dext.push_back(globalPriority);
+        dci.enabledExtensionCount = static_cast<uint32_t>(dext.size());
+        dci.ppEnabledExtensionNames = dext.data();
+        qci.pNext = &gp;
+        const VkResult made = vkCreateDevice(physical_, &dci, nullptr, &device_);
+        if (made == VK_SUCCESS) LOG("GPU queue: high priority (%s)", globalPriority);
+        else {
+            LOG("GPU queue: high priority refused (%d), normal priority", made);
+            device_ = VK_NULL_HANDLE;
+            qci.pNext = nullptr;
+            dext.pop_back();
+            dci.enabledExtensionCount = static_cast<uint32_t>(dext.size());
+        }
+    }
+    if (!device_ && !VK_OK(vkCreateDevice(physical_, &dci, nullptr, &device_))) return false;
     vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
 #ifdef _WIN32
     if (importWin32) {   // the adapter this device is on, so the compositor can check it's the one it draws with
@@ -1077,7 +1215,7 @@ bool HslRenderer::init(uint32_t eyeWidth, uint32_t eyeHeight) {
     createSharedResources();
     createGuidePipelines();
     createSplatPipeline();
-    ring_ = createBuffer(kRingSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    ring_ = createBuffer(kRingStart, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);   // (ringFits grows it when a frame needs more)
     // Per-draw GPU timestamps: a slow frame names the objects that cost it.
     if (props.limits.timestampComputeAndGraphics && props.limits.timestampPeriod > 0 && !std::getenv("FH_NO_PROF")) {
         timestampPeriod_ = props.limits.timestampPeriod;
@@ -1099,21 +1237,14 @@ void HslRenderer::createTargets() {
     static const bool blocky = std::getenv("FH_BLOCKY_FOV") != nullptr;   // A/B: the coarse regions stretched, as before
     smoothFov_ = fdmOn_ && !blocky;
     const VkImageCreateFlags subFlag = smoothFov_ ? VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT : 0;
-    if (smoothFov_)
-        sub_ = createImage2D(width_, height_, viewCount, 1, VK_SAMPLE_COUNT_1_BIT, color,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-                             VK_IMAGE_VIEW_TYPE_2D_ARRAY, fdmFlag | subFlag);
-    resolve_ = createImage2D(width_, height_, viewCount, 1, VK_SAMPLE_COUNT_1_BIT, color,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                             VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | fdmFlag);
-    for (uint32_t l = 0; l < viewCount; ++l) {
-        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = resolve_.image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, l, 1};
-        vkCreateImageView(device_, &vi, nullptr, &layerViews_[l]);
-    }
+    // Our own images of the frame: the foveated one (sub_, for our smoothing pass) and the finished one (resolve_,
+    // copied out, read back). Drawn straight into the compositor's images, the compositor smoothing as it samples,
+    // neither is used: each made only if a frame ever needs it (ensureResolve), 45 MB apiece at the headset's size.
+    subFlags_ = fdmFlag | subFlag;
+    resolveFlags_ = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | fdmFlag;
+    static const bool eagerResolve = std::getenv("FH_EAGER_RESOLVE") != nullptr;
+    if (smoothFov_ && (!exportDirect || !exportsSubsampled() || eagerResolve)) createSubImage();
+    if (!exportDirect || eagerResolve) createResolveImage();
     if (ms) colorMs_ = createImage2D(width_, height_, viewCount, 1, samples_, color,
                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
                                      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY, fdmFlag | subFlag);
@@ -1265,7 +1396,51 @@ void HslRenderer::createTargets() {
         smoothFov_ = false;
         destroy(sub_);
     }
+    if (smoothFov_ ? sub_.image != VK_NULL_HANDLE : resolve_.image != VK_NULL_HANDLE)
+        createMainFramebuffer();                 // (its last attachment: sub_, or resolve_)
+    if (smoothFov_) {
+        createFovPass();
+        if (resolve_.image) createFovFramebuffer();
+        if (sub_.image) writeFovSource();
+    }
+}
+
+void HslRenderer::createSubImage() {
+    sub_ = createImage2D(width_, height_, viewCount, 1, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_SRGB,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_VIEW_TYPE_2D_ARRAY, subFlags_);
+}
+
+// The smoothing pass reads the foveated frame (sub_).
+void HslRenderer::writeFovSource() {
+    VkDescriptorImageInfo ii = {VK_NULL_HANDLE, sub_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = fovSet_;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    if (fovSet_) vkUpdateDescriptorSets(device_, 1, &w, 0, nullptr);
+}
+
+void HslRenderer::createResolveImage() {
+    resolve_ = createImage2D(width_, height_, viewCount, 1, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_SRGB,
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_VIEW_TYPE_2D_ARRAY, resolveFlags_);
+    for (uint32_t l = 0; l < viewCount && resolve_.image; ++l) {
+        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = resolve_.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, l, 1};
+        vkCreateImageView(device_, &vi, nullptr, &layerViews_[l]);
+    }
+}
+
+// The main pass's framebuffer: the multisampled colour and depth, then where it resolves (sub_ with smooth foveation,
+// else resolve_), and the density map.
+void HslRenderer::createMainFramebuffer() {
     const VkImageView out = smoothFov_ ? sub_.view : resolve_.view;
+    const bool ms = samples_ != VK_SAMPLE_COUNT_1_BIT;
     std::vector<VkImageView> views = ms ? std::vector<VkImageView>{colorMs_.view, depth_.view, out}
                                         : std::vector<VkImageView>{out, depth_.view};
     if (fdmOn_) views.push_back(fdm_.view);
@@ -1277,24 +1452,37 @@ void HslRenderer::createTargets() {
     fb.height = height_;
     fb.layers = 1;
     vkCreateFramebuffer(device_, &fb, nullptr, &framebuffer_);
-    if (smoothFov_) {
-        createFovPass();
-        VkFramebufferCreateInfo ff = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-        ff.renderPass = fovPass_;
-        ff.attachmentCount = 1;
-        ff.pAttachments = &resolve_.view;
-        ff.width = width_;
-        ff.height = height_;
-        ff.layers = 1;
-        vkCreateFramebuffer(device_, &ff, nullptr, &fovFb_);
-        VkDescriptorImageInfo ii = {VK_NULL_HANDLE, sub_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = fovSet_;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo = &ii;
-        if (fovSet_) vkUpdateDescriptorSets(device_, 1, &w, 0, nullptr);
+}
+
+void HslRenderer::createFovFramebuffer() {
+    VkFramebufferCreateInfo ff = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    ff.renderPass = fovPass_;
+    ff.attachmentCount = 1;
+    ff.pAttachments = &resolve_.view;
+    ff.width = width_;
+    ff.height = height_;
+    ff.layers = 1;
+    vkCreateFramebuffer(device_, &ff, nullptr, &fovFb_);
+}
+
+// A frame not going straight into a compositor image (none yet, a read back): our own image for it, made now.
+void HslRenderer::ensureResolve() {
+    if (resolve_.image && (!smoothFov_ || sub_.image)) return;
+    VkDeviceSize made = 0;
+    if (smoothFov_ && !sub_.image) {
+        createSubImage();
+        if (!sub_.image) return;
+        writeFovSource();
+        made += sub_.memSize;
     }
+    if (!resolve_.image) {
+        createResolveImage();
+        if (!resolve_.image) return;
+        made += resolve_.memSize;
+    }
+    if (!framebuffer_) createMainFramebuffer();
+    if (smoothFov_ && !fovFb_) createFovFramebuffer();
+    LOG("own frame images made (%.0f MB): a frame not drawn straight into the compositor's", made / 1048576.0);
 }
 
 // A pass with one single-sample colour attachment over both views (multiview), cleared by nothing (every pixel is
@@ -1528,6 +1716,7 @@ void HslRenderer::createSharedResources() {
     s.addressModeU = s.addressModeV = s.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     s.maxLod = VK_LOD_CLAMP_NONE;
     if (const char* e = std::getenv("FH_MIN_LOD")) s.minLod = static_cast<float>(std::atof(e));   // A/B: texture bandwidth
+    s.mipLodBias = std::clamp(lodBias, -2.0f, 2.0f);
     vkCreateSampler(device_, &s, nullptr, &wrapSampler_);
     s.anisotropyEnable = anisotropy_ ? VK_TRUE : VK_FALSE;
     s.maxAnisotropy = anisotropy_ ? std::clamp(anisotropy, 1.0f, std::max(1.0f, maxAniso_)) : 1.0f;
@@ -1632,7 +1821,15 @@ int HslRenderer::programFor(const ShaderProgramSrc& src) {
         vkCreateDescriptorSetLayout(device_, &lci, nullptr, &p.setLayouts[s]);
     }
     for (const auto& r : p.sets[0])
-        if (r.binding == 0 && isBuffer(r.kind) && r.members.size() > globalMembers_.size()) globalMembers_ = r.members;
+        if (r.binding == 0 && isBuffer(r.kind)) {
+            static const bool logLayouts = std::getenv("FH_LOG_GLOBALS") != nullptr;
+            if (logLayouts) {
+                std::string l;
+                for (const auto& m : r.members) l += m.name + "@" + std::to_string(m.offset) + ":" + std::to_string(m.size) + " ";
+                LOG("globals layout %s: %s", src.path.c_str(), l.c_str());
+            }
+            if (r.members.size() > globalMembers_.size()) { globalMembers_ = r.members; eyeFieldsStale_ = true; }
+        }
     for (const auto& r : p.sets[2])
         if (isBuffer(r.kind) && has(lower(r.name), "lightbaker")) p.lightBaker = true;
 
@@ -1733,7 +1930,7 @@ void HslRenderer::writeSharedSets(Program& p) {
                         // HSR's derived lightUniforms: these five are 1 (byte 112-156, 168-172), all else zero.
                         const bool one = mn == "iblreflectiontint" || mn == "ibldiffusetint" || mn == "externalaverageluminance" ||
                                          mn == "iblreflectionmaxadaptationfactor" || mn == "iblreflectionluminanceinverse";
-                        if (!one || m.integer || m.offset + m.size > lightUniforms_.size) continue;
+                        if (!one || m.integer || uint64_t(m.offset) + m.size > lightUniforms_.size) continue;   // (64-bit: no wrap)
                         float* lf = reinterpret_cast<float*>(static_cast<u8*>(lightUniforms_.mapped) + m.offset);
                         for (uint32_t k = 0; k * 4 < m.size; ++k) lf[k] = 1.0f;
                     }
@@ -1817,6 +2014,15 @@ VkPipeline HslRenderer::pipelineFor(Program& p, int blend, bool cull, bool sky, 
     // (cutDepthShader) and its shading pass keeps to the samples that pass left at its depth (EQUAL below), as with MSAA.
     const bool cutout = blend == 0 && (a2c || has(lower(p.path), "animvege"));
     msi.alphaToCoverageEnable = samples_ != VK_SAMPLE_COUNT_1_BIT && cutout ? VK_TRUE : VK_FALSE;
+    // Smooth shading: not for the sky (a smooth picture far off: one colour per pixel is the same picture, its edges
+    // against the home smoothed by MSAA's coverage anyway), often a third or more of the view. FH_SKY_SAMPLESHADE=1: it too.
+    // (Tried for Clay's unlit shader: one invocation a pixel reading its texture where each sample is. Close to the same
+    // picture, and slower on the headset than the GPU's own per-sample shading, so not used.)
+    static const bool skyShade = std::getenv("FH_SKY_SAMPLESHADE") != nullptr;
+    if (sampleShading && sampleRateShading_ && samples_ != VK_SAMPLE_COUNT_1_BIT && (!sky || skyShade)) {
+        msi.sampleShadingEnable = VK_TRUE;
+        msi.minSampleShading = 1.0f;
+    }
     VkPipelineDepthStencilStateCreateInfo dsi = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     // The sky goes behind everything. Meta's skybox shader places it at the clip-space depth the native renderer
     // expects, which is not ours, so its depth comes from the viewport instead: drawn after the opaque meshes with
@@ -2140,6 +2346,7 @@ VkImageView HslRenderer::hdrTexture(const std::vector<u16>* half, const std::sha
             Image img = createAstcTexture(*src, fmt);
             if (!img.view) return white_.view;
             keepAlive_.push_back(src);
+            uploadedSrc_.push_back(src);
             textureCache_[key] = img;
             return img.view;
         }
@@ -2211,6 +2418,7 @@ VkImageView HslRenderer::streamTexture(const std::shared_ptr<const TexSource>& s
         if (!img.view) return streamed_[key] = placeholder;   // refused (damaged sizes): the placeholder for good
         textureCache_[reinterpret_cast<uintptr_t>(src.get()) * 2 + (srgb ? 1 : 0)] = img;
         keepAlive_.push_back(use);
+        uploadedSrc_.push_back(use);   // (on the GPU whole; never one the cache builder reads: that's the other branch)
         streamed_[key] = img.view;
         return img.view;
     }
@@ -2223,6 +2431,22 @@ VkImageView HslRenderer::streamTexture(const std::shared_ptr<const TexSource>& s
         pendingSrc_[key] = src;
     }
     return placeholder;
+}
+
+// releaseSources: a texture's compressed copy in RAM freed once it's on the GPU. Every texture a home uses is asked for
+// (as sRGB, linear, or both) while its meshes go up, so once loaded: freed when every way it was asked for is on the
+// GPU. Never one without mips (the texture cache's builder may be reading it on its own thread).
+void HslRenderer::releaseSource(const TexSource* t) {
+    if (!releaseSources || !loadDone_ || !t || t->astc.empty()) return;
+    if (t->mips <= 1 && std::max(t->w, t->h) > 256) return;
+    for (const bool srgb : {false, true}) {
+        const TexKey k{t, srgb};
+        if (pendingSrc_.count(k) && !streamed_.count(k)) return;   // still to be decoded and uploaded this way
+    }
+    TexSource& m = const_cast<TexSource&>(*t);   // (the loader made it non-const; only the renderer reads it now)
+    releasedBytes_ += m.astc.capacity();
+    ++releasedCount_;
+    std::vector<u8>().swap(m.astc);
 }
 
 void HslRenderer::startWorkers() {
@@ -2360,7 +2584,9 @@ void HslRenderer::pumpTextures(double budgetMs) {
         }
         const VkDeviceSize bytes = d.prep.pixels.size();
         const VkDeviceSize at = (ringHead_ + 255) & ~VkDeviceSize(255);
-        if (bytes > kRingSize) {                 // cannot happen for <= 8K RGBA8; own staging just in case
+        const bool fits = ringFits(at, bytes);
+        // Too big for the ring, or it can't grow here (outside a frame): its own staging, uploaded now
+        if (!fits && (bytes > kRingSize || !recordInto_)) {
             d.prep.staging = createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
             if (!d.prep.staging.buf) { destroy(d.prep.img); waiting_.erase(d.key); continue; }   // placeholder stays
             std::memcpy(d.prep.staging.mapped, d.prep.pixels.data(), static_cast<size_t>(bytes));
@@ -2368,7 +2594,7 @@ void HslRenderer::pumpTextures(double budgetMs) {
             oneShot([&](VkCommandBuffer c) { recordTextureUpload(c, d.prep); });
             retire(d.prep.staging);
         } else {
-            if (at + bytes > kRingSize) break;   // ring full this frame: the rest next frame
+            if (!fits) break;                    // ring full this frame: the rest next frame
             std::memcpy(static_cast<u8*>(ring_.mapped) + at, d.prep.pixels.data(), static_cast<size_t>(bytes));
             ringHead_ = at + bytes;
             d.prep.staging = ring_;              // borrowed, never freed here
@@ -2384,6 +2610,7 @@ void HslRenderer::pumpTextures(double budgetMs) {
         Image img = d.prep.img;
         textureCache_[reinterpret_cast<uintptr_t>(d.key.first) * 2 + (d.key.second ? 1 : 0)] = img;
         streamed_[d.key] = img.view;
+        releaseSource(d.key.first);
         auto w = waiting_.find(d.key);
         if (w == waiting_.end()) continue;
         std::vector<VkWriteDescriptorSet> writes;
@@ -2600,6 +2827,16 @@ void HslRenderer::createGuidePipelines() {
         ds.depthCompareOp = VK_COMPARE_OP_LESS;
         alphaScale = 0.25f;
         if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pci, nullptr, &guide_.hidden) != VK_SUCCESS) guide_.hidden = VK_NULL_HANDLE;
+        // The windows' mask (setWindowMask): alpha alone, no blending. First a sheet across the view clears it to 0,
+        // then the windows set it to 1 where the home is in front of them (reversed-Z: their depth less than the home's).
+        alphaScale = 1.0f;
+        cb.blendEnable = VK_FALSE;
+        cb.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+        ds.depthTestEnable = VK_FALSE;
+        if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pci, nullptr, &guide_.maskClear) != VK_SUCCESS) guide_.maskClear = VK_NULL_HANDLE;
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS;
+        if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pci, nullptr, &guide_.mask) != VK_SUCCESS) guide_.mask = VK_NULL_HANDLE;
     }
     if (vs) vkDestroyShaderModule(device_, vs, nullptr);
     if (fs) vkDestroyShaderModule(device_, fs, nullptr);
@@ -2621,7 +2858,10 @@ void HslRenderer::setStaticGuide(const std::vector<GuideVertex>& tris, size_t xr
 
 void HslRenderer::destroyGuide() {
     for (Buffer& b : guide_.vbo) destroy(b);
+    for (Buffer& b : guide_.maskVbo) destroy(b);
     destroy(guide_.staticVbo);
+    if (guide_.maskClear) vkDestroyPipeline(device_, guide_.maskClear, nullptr);
+    if (guide_.mask) vkDestroyPipeline(device_, guide_.mask, nullptr);
     if (guide_.visible) vkDestroyPipeline(device_, guide_.visible, nullptr);
     if (guide_.hidden) vkDestroyPipeline(device_, guide_.hidden, nullptr);
     if (guide_.layout) vkDestroyPipelineLayout(device_, guide_.layout, nullptr);
@@ -2641,8 +2881,28 @@ void HslRenderer::drawGuide(const EyeView eyes[2]) {
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, guide_.visible);
         vkCmdDraw(cmd_, guide_.staticVertexCount, 1, 0, 0);
     }
-    if (guideVerts_.empty()) return;
-    const VkDeviceSize bytes = guideVerts_.size() * sizeof(GuideVertex);
+    // The time of day's tint: a sheet 8 cm in front of the eyes (past the 5 cm near plane), 2 m across, facing them.
+    std::vector<GuideVertex>& withTint = guideTinted_;   // (no allocation a frame)
+    const std::vector<GuideVertex>* verts = &guideVerts_;
+    if (screenTint_[3] > 0.002f) {
+        const float* v = eyes[0].view.m;   // view-from-world, column-major: its rows are the eye's axes in the world
+        const float right[3] = {v[0], v[4], v[8]}, up[3] = {v[1], v[5], v[9]}, back[3] = {v[2], v[6], v[10]};
+        float c[3];
+        for (int k = 0; k < 3; ++k) c[k] = (eyes[0].position[k] + eyes[1].position[k]) * 0.5f - back[k] * 0.08f;
+        auto corner = [&](float sx, float sy) {
+            GuideVertex g;
+            for (int k = 0; k < 3; ++k) g.pos[k] = c[k] + right[k] * sx + up[k] * sy;
+            for (int k = 0; k < 3; ++k) g.rgba[k] = screenTint_[k];
+            g.rgba[3] = std::min(screenTint_[3], 0.95f);
+            return g;
+        };
+        withTint.assign(guideVerts_.begin(), guideVerts_.end());
+        const GuideVertex a = corner(-1, -1), b = corner(1, -1), cc = corner(1, 1), d = corner(-1, 1);
+        withTint.insert(withTint.end(), {a, b, cc, a, cc, d});
+        verts = &withTint;
+    }
+    if (verts->empty()) return;
+    const VkDeviceSize bytes = verts->size() * sizeof(GuideVertex);
     // This command buffer's own copy: the other one's may still be drawn from (a frame recorded early).
     Buffer& vbo = guide_.vbo[cmdIndex_];
     if (vbo.size < bytes) {
@@ -2650,16 +2910,56 @@ void HslRenderer::drawGuide(const EyeView eyes[2]) {
         vbo = createBuffer(std::max<VkDeviceSize>(bytes * 3 / 2, 64 << 10), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
         if (!vbo.mapped) return;
     }
-    std::memcpy(vbo.mapped, guideVerts_.data(), static_cast<size_t>(bytes));
+    std::memcpy(vbo.mapped, verts->data(), static_cast<size_t>(bytes));
     float vp[32];
     for (int e = 0; e < 2; ++e) mat4mul4(eyes[e].proj.m, eyes[e].view.m, vp + 16 * e);
     VkDeviceSize zero = 0;
     vkCmdBindVertexBuffers(cmd_, 0, 1, &vbo.buf, &zero);
     vkCmdPushConstants(cmd_, guide_.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vp, vp);
-    const uint32_t n = static_cast<uint32_t>(guideVerts_.size());
-    if (guide_.hidden) { vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, guide_.hidden); vkCmdDraw(cmd_, n, 1, 0, 0); }
+    const uint32_t n = static_cast<uint32_t>(verts->size());
+    // (the faint copy behind walls: never the time-of-day tint, 8 cm before the eyes with nothing in front of it;
+    // that would be the whole view rasterized again for nothing)
+    const uint32_t behind = verts == &withTint ? static_cast<uint32_t>(guideVerts_.size()) : n;
+    if (guide_.hidden && behind) { vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, guide_.hidden); vkCmdDraw(cmd_, behind, 1, 0, 0); }
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, guide_.visible);
     vkCmdDraw(cmd_, n, 1, 0, 0);
+}
+
+// The windows' mask, last in the pass: the alpha cleared by a sheet just past the near plane (the time of day's tint's
+// place), then set to 1 by the windows where the home is in front of them.
+void HslRenderer::drawWindowMask(const EyeView eyes[2]) {
+    if (!maskOn_ || !windowMaskAvailable()) return;
+    const float* v = eyes[0].view.m;
+    const float right[3] = {v[0], v[4], v[8]}, up[3] = {v[1], v[5], v[9]}, back[3] = {v[2], v[6], v[10]};
+    float c[3];
+    for (int k = 0; k < 3; ++k) c[k] = (eyes[0].position[k] + eyes[1].position[k]) * 0.5f - back[k] * 0.08f;
+    auto corner = [&](float sx, float sy) {
+        GuideVertex g{};
+        for (int k = 0; k < 3; ++k) g.pos[k] = c[k] + right[k] * sx + up[k] * sy;
+        return g;   // (all 0: alpha 0)
+    };
+    const GuideVertex a = corner(-1, -1), b = corner(1, -1), cc = corner(1, 1), d = corner(-1, 1);
+    maskAll_.assign({a, b, cc, a, cc, d});
+    maskAll_.insert(maskAll_.end(), maskVerts_.begin(), maskVerts_.end());
+    const VkDeviceSize bytes = maskAll_.size() * sizeof(GuideVertex);
+    Buffer& vbo = guide_.maskVbo[cmdIndex_];
+    if (vbo.size < bytes) {
+        destroy(vbo);
+        vbo = createBuffer(std::max<VkDeviceSize>(bytes * 3 / 2, 16 << 10), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
+        if (!vbo.mapped) return;
+    }
+    std::memcpy(vbo.mapped, maskAll_.data(), static_cast<size_t>(bytes));
+    float vp[32];
+    for (int e = 0; e < 2; ++e) mat4mul4(eyes[e].proj.m, eyes[e].view.m, vp + 16 * e);
+    VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cmd_, 0, 1, &vbo.buf, &zero);
+    vkCmdPushConstants(cmd_, guide_.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vp, vp);
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, guide_.maskClear);
+    vkCmdDraw(cmd_, 6, 1, 0, 0);
+    if (!maskVerts_.empty()) {
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, guide_.mask);
+        vkCmdDraw(cmd_, static_cast<uint32_t>(maskVerts_.size()), 1, 6, 0);
+    }
 }
 
 // ── Debug views ──
@@ -2751,6 +3051,7 @@ VkPipeline HslRenderer::debugPipeline(const Program& p, int mode) {
     vps.viewportCount = 1; vps.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = mode == kDbgWire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    if (mode == kDbgEdges) ia.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
     rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = samples_;
@@ -2800,9 +3101,56 @@ void HslRenderer::drawDebug(const GpuMesh& gm, int mode, const float color[4], c
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, dbg_.layout, 0, 1, &dbg_.set, 0, nullptr);
     vkCmdBindVertexBuffers(cmd_, 0, 1, &gm.vbo.buf, &zero);
-    vkCmdBindIndexBuffer(cmd_, gm.ibo.buf, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(cmd_, gm.indexCount, 1, 0, 0, dbg_.used);
+    const bool edges = mode == kDbgEdges;
+    vkCmdBindIndexBuffer(cmd_, edges ? gm.edgeIbo.buf : gm.ibo.buf, 0, !edges && gm.idx16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(cmd_, edges ? gm.edgeCount : gm.indexCount, 1, 0, 0, dbg_.used);
     ++dbg_.used;
+}
+
+static u32 meshVerts(const MeshData& md);
+// The Wireframe view's lines: each shown mesh's unique edges (a triangle's shared with its neighbour drawn once), as
+// the selection highlight makes them. Once per mesh, over the first frames the view is shown.
+void HslRenderer::buildWireEdges() {
+    if (!scene_) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool batch = !loadCmd_ && !recordInto_;
+    if (batch) beginUploadBatch();
+    size_t built = 0, lines = 0;
+    std::vector<uint64_t> keys;
+    std::vector<u32> edges;
+    for (GpuMesh& gm : meshes_) {
+        if (gm.edgesTried || gm.sceneIndex < 0 || static_cast<size_t>(gm.sceneIndex) >= scene_->meshes.size()) continue;
+        // A few milliseconds a frame (a big home's 400k edges took 40 ms at once: a hitch as the view came on); the
+        // meshes not done yet keep their outlines meanwhile.
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(3)) break;
+        gm.edgesTried = true;
+        const MeshData& md = scene_->meshes[gm.sceneIndex];
+        const u32 nv = meshVerts(md);
+        // Only where the vertex buffer is the mesh's own vertices in its own order (not a merged batch): else the
+        // polygon-mode outline stays.
+        if (!nv || md.indices.size() < 3 || gm.program < 0 || gm.vbo.size < static_cast<VkDeviceSize>(nv) * programs_[gm.program].stride) continue;
+        keys.clear();
+        keys.reserve(md.indices.size());
+        for (size_t t = 0; t + 2 < md.indices.size(); t += 3) {
+            const u32 idx[3] = {md.indices[t], md.indices[t + 1], md.indices[t + 2]};
+            if (idx[0] >= nv || idx[1] >= nv || idx[2] >= nv) continue;
+            for (int e = 0; e < 3; ++e) {
+                const u32 a = std::min(idx[e], idx[(e + 1) % 3]), b = std::max(idx[e], idx[(e + 1) % 3]);
+                if (a != b) keys.push_back(static_cast<uint64_t>(a) << 32 | b);
+            }
+        }
+        if (keys.empty()) continue;
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        edges.clear();
+        edges.reserve(keys.size() * 2);
+        for (uint64_t k : keys) { edges.push_back(static_cast<u32>(k >> 32)); edges.push_back(static_cast<u32>(k)); }
+        gm.edgeIbo = createDeviceBuffer(edges.data(), edges.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        if (gm.edgeIbo.buf) { gm.edgeCount = static_cast<uint32_t>(edges.size()); ++built; lines += keys.size(); }
+    }
+    if (batch) flushUploadBatch();
+    if (built > 4) LOG("wireframe: %zu meshes' edges (%zu lines) in %.1f ms", built, lines,
+                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
 void HslRenderer::destroySelection() {
@@ -3203,7 +3551,7 @@ bool HslRenderer::uploadMesh(const MeshData& md, int sceneIndex) {
     } else {
         gm.vbo = createDeviceBuffer(vbo.data(), vbo.size(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     }
-    gm.ibo = createDeviceBuffer(indices->data(), indices->size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    gm.ibo = createIndexBuffer(*indices, gm.idx16);
     gm.indexCount = static_cast<uint32_t>(indices->size());
     if (!gm.vbo.buf || !gm.ibo.buf) return drop("no memory for its vertices");
 
@@ -3578,6 +3926,12 @@ bool HslRenderer::loadStep(double budgetMs) {
             const spvopt::Stats st = spvopt::stats();
             LOG("spir-v optimizer (flags %d): %u modules made in %.0f ms, %u reused, %u failed", spvopt::flags(), st.made, st.ms, st.cached, st.failed);
         }
+        if (releaseSources) {   // the textures already on the GPU: their copies in RAM go (the rest as they arrive)
+            for (const std::shared_ptr<const TexSource>& t : uploadedSrc_) releaseSource(t.get());
+            for (const auto& [key, t] : pendingSrc_) releaseSource(t.get());
+            if (releasedCount_) LOG("%zu textures' compressed copies freed from RAM (%.1f MB): the GPU has them", releasedCount_, releasedBytes_ / 1048576.0);
+        }
+        uploadedSrc_.clear();
     }
     return true;
 }
@@ -3617,6 +3971,7 @@ void HslRenderer::unload() {
     for (auto& m : meshes_) {
         destroy(m.vbo);
         destroy(m.ibo);
+        destroy(m.edgeIbo);
         for (auto& b : m.ubos) destroy(b);
         for (auto& i : m.images) destroy(i);
         if (m.set2) vkFreeDescriptorSets(device_, descPool_, 1, &m.set2);
@@ -3650,6 +4005,9 @@ void HslRenderer::unload() {
     pendingSrc_.clear();
     requested_.clear();
     keepAlive_.clear();
+    if (releasedCount_) LOG("this home: %zu textures' RAM copies were freed once on the GPU (%.1f MB)", releasedCount_, releasedBytes_ / 1048576.0);
+    releasedCount_ = releasedBytes_ = 0;
+    uploadedSrc_.clear();
     for (auto& kv : textureCache_) destroy(kv.second);
     textureCache_.clear();
     for (auto& p : programs_) {
@@ -3730,8 +4088,11 @@ void HslRenderer::updateMeshIndices(const std::vector<int>& sceneIndices) {
         gm.indexCount = static_cast<uint32_t>(indices.size());
         if (indices.empty()) indices.assign(3, 0);           // nothing left: a buffer can't be empty
         destroy(gm.ibo);
-        gm.ibo = createDeviceBuffer(indices.data(), indices.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        gm.ibo = createIndexBuffer(indices, gm.idx16);
         if (!gm.ibo.buf) gm.indexCount = 0;
+        destroy(gm.edgeIbo);                                  // (its wireframe edges: made again from these)
+        gm.edgeCount = 0;
+        gm.edgesTried = false;
         gm.cull = md.cullBack && !noCull;
         gm.dupOf = -1;                                        // (no longer the copy it was)
     }
@@ -3836,10 +4197,11 @@ void HslRenderer::buildBatches() {
             if (b.sorted) {   // (written each frame the order changes: sortBatch)
                 for (Buffer& sb : b.sortIbo) sb = createBuffer(indices.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true);
                 if (b.sortIbo[0].mapped && b.sortIbo[1].mapped) bm.ibo = b.sortIbo[0];
+                bm.idx16 = false;                         // (rewritten as 32-bit indices: sortBatch)
                 b.indices = indices;
                 b.ranges = std::move(ranges);
             } else {
-                bm.ibo = createDeviceBuffer(indices.data(), indices.size() * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+                bm.ibo = createIndexBuffer(indices, bm.idx16);
             }
             flushUploadBatch();
             bm.indexCount = b.sorted ? 0 : static_cast<uint32_t>(indices.size());
@@ -3894,6 +4256,7 @@ void HslRenderer::resize(uint32_t eyeWidth, uint32_t eyeHeight) {
     vkDeviceWaitIdle(device_);
     for (VkImageView& v : layerViews_) { if (v) vkDestroyImageView(device_, v, nullptr); v = VK_NULL_HANDLE; }
     vkDestroyFramebuffer(device_, framebuffer_, nullptr);
+    framebuffer_ = VK_NULL_HANDLE;
     destroyExportFramebuffers();                 // (they hold the old attachments: new ones come with new export images)
     if (fovFb_) { vkDestroyFramebuffer(device_, fovFb_, nullptr); fovFb_ = VK_NULL_HANDLE; }
     for (Image* i : {&colorMs_, &depth_, &resolve_, &fdm_, &sub_}) destroy(*i);
@@ -3915,23 +4278,41 @@ void HslRenderer::updateGlobals(const EyeView eyes[2], float timeSec) {
         rot.m[12] = rot.m[13] = rot.m[14] = 0;
         mat4mul4(eyes[e].proj.m, rot.m, skyVp[e].m);
     }
+    // Each eye's values, kept apart, and each per-eye field given its eye's (worked out once per set of members).
+    if (eyeFieldsStale_) {
+        eyeFieldsStale_ = false;
+        eyeFields_.clear();
+        std::string l;
+        for (const auto& m : globalMembers_) {
+            int eye = 0;
+            const int what = eyeFieldOf(lower(m.name), eye);
+            if (what < 0) continue;
+            const uint32_t stride = what == 3 ? 16 : 64;
+            const bool both = m.size >= 2 * stride;
+            eyeFields_.push_back({what, m.offset, eye, both});
+            l += m.name + (both ? ": both eyes " : eye ? ": right eye " : ": left eye ");
+        }
+        if (!eyeFields_.empty()) LOG("per-eye globals: %s", l.c_str());
+    }
+    {
+        float cam[2][4];
+        for (int e = 0; e < 2; ++e) { cam[e][0] = eyes[e].position[0]; cam[e][1] = eyes[e].position[1]; cam[e][2] = eyes[e].position[2]; cam[e][3] = 1; }
+        const void* value[4][2] = {{vp[0].m, vp[1].m}, {skyVp[0].m, skyVp[1].m}, {eyes[0].view.m, eyes[1].view.m}, {cam[0], cam[1]}};
+        for (const EyeField& f : eyeFields_) {
+            const size_t stride = f.what == 3 ? 16 : 64;
+            if (f.both) {
+                put(f.offset, value[f.what][0], stride);
+                put(f.offset + static_cast<uint32_t>(stride), value[f.what][1], stride);
+            } else {
+                put(f.offset, value[f.what][f.eye], stride);
+            }
+        }
+    }
     for (const auto& m : globalMembers_) {
         const std::string n = lower(m.name);
-        const bool pair = m.size >= 128;
-        if (has(n, "skyboxclipfromworld")) {
-            put(m.offset, skyVp[0].m, 64);
-            if (pair) put(m.offset + 64, skyVp[1].m, 64);
-        } else if (has(n, "clipfromworld")) {           // clipFromWorld[2]
-            put(m.offset, vp[0].m, 64);
-            if (pair) put(m.offset + 64, vp[1].m, 64);
-        } else if (has(n, "viewfromworld")) {
-            put(m.offset, eyes[0].view.m, 64);
-            if (pair) put(m.offset + 64, eyes[1].view.m, 64);
-        } else if (has(n, "worldcamerapos")) {
-            float p0[4] = {eyes[0].position[0], eyes[0].position[1], eyes[0].position[2], 1};
-            float p1[4] = {eyes[1].position[0], eyes[1].position[1], eyes[1].position[2], 1};
-            put(m.offset, p0, 16);
-            if (m.size >= 32) put(m.offset + 16, p1, 16);
+        int eyeUnused = 0;
+        if (eyeFieldOf(n, eyeUnused) >= 0) {
+            // (each eye's own values, written below)
         } else if (n == "reversez") {                    // HSR: 1 (the corpus only authors Greater depth compares)
             float one = 1;
             // HSR sets 1 with its own sky projection; with this renderer's head-locked sky cube, 1 clips the sky away.
@@ -4012,6 +4393,7 @@ void HslRenderer::render(const EyeView eyes[2], float timeSec) {
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const auto t0 = clk::now();
     if (lost_) return;                          // the GPU reset and took this device with it: nothing draws again
+    if (debugView_ == kViewWireframe && loadDone_) buildWireEdges();   // (meshes new since: theirs now; the rest have them)
     clk::time_point t1, ta, tb, tg, tc, t2, t3;
     uint32_t pipeBinds = 0, draws = 0;
     uint64_t tris = 0;
@@ -4205,6 +4587,7 @@ void HslRenderer::render(const EyeView eyes[2], float timeSec) {
     VkRenderPassBeginInfo rp = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     // exportDirect: the frame goes straight into the compositor's image for this slot (no copy at the end).
     const bool direct = exportDirect && exportSlot >= 0 && static_cast<size_t>(exportSlot) < exportFbs_.size();
+    if (!direct) ensureResolve();               // (drawn into our own image: made the first time it's needed)
     lastExportSlot_ = direct ? exportSlot : -1;
     if (fdmOn_ && !fdmOffset_ && fdm_.image) {
         // Foveation without offsets: the density map itself is redrawn with each eye's full-detail centre where it
@@ -4243,7 +4626,7 @@ void HslRenderer::render(const EyeView eyes[2], float timeSec) {
                 fdmKey_ = key;
             }
         }
-        if (key != fdmKey_ && at + bytes <= kRingSize && ring_.mapped) {
+        if (key != fdmKey_ && ringFits(at, bytes)) {
             uint8_t* dst = static_cast<uint8_t*>(ring_.mapped) + at;
             std::vector<float> dens;
             for (uint32_t l = 0; l < viewCount; ++l) {
@@ -4406,7 +4789,7 @@ void HslRenderer::render(const EyeView eyes[2], float timeSec) {
         }
         VkDeviceSize zero = 0;
         if (gm.vbo.buf != boundVbo) { vkCmdBindVertexBuffers(cmd_, 0, 1, &gm.vbo.buf, &zero); boundVbo = gm.vbo.buf; }
-        if (gm.ibo.buf != boundIbo) { vkCmdBindIndexBuffer(cmd_, gm.ibo.buf, 0, VK_INDEX_TYPE_UINT32); boundIbo = gm.ibo.buf; }
+        if (gm.ibo.buf != boundIbo) { vkCmdBindIndexBuffer(cmd_, gm.ibo.buf, 0, gm.idx16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32); boundIbo = gm.ibo.buf; }
         // Inside a multiview pass each timestamp takes viewCount consecutive queries.
         // Per-draw timestamps serialize the GPU (each waits for the work before it): opt-in only.
         static const bool profDraws = std::getenv("FH_PROF_DRAWS") != nullptr;
@@ -4506,7 +4889,7 @@ void HslRenderer::render(const EyeView eyes[2], float timeSec) {
             for (auto& gm : meshes_) {
                 if (!shown(gm)) continue;
                 const float c[4] = {gm.blend ? 0.35f : gm.alphaToCoverage ? 0.45f : 0.92f, gm.blend ? 0.7f : 0.95f, gm.blend ? 1.0f : gm.alphaToCoverage ? 0.45f : 0.92f, 0.55f};
-                drawDebug(gm, kDbgWire, c, eyes, true);
+                drawDebug(gm, gm.edgeCount ? kDbgEdges : kDbgWire, c, eyes, true);
             }
         } else if (debugView_ == kViewMeshes) {
             for (size_t pass = 0; pass < 2; ++pass)              // solid ones first, see-through over them
@@ -4558,6 +4941,7 @@ void HslRenderer::render(const EyeView eyes[2], float timeSec) {
         vkCmdDrawIndexed(cmd_, sel_.edgeCount, 1, 0, 0, 0);
     }
     drawGuide(eyes);
+    drawWindowMask(eyes);
 
     if (fdmOn_ && fdmOffset_) {   // foveation: each eye's full-detail centre moved to where it looks (the map's middle on that point)
         VkOffset2D offs[2] = {};
@@ -4855,6 +5239,8 @@ void HslRenderer::destroyExportImages(std::vector<ExportImage>& images) {
 
 bool HslRenderer::readback(uint32_t layer, std::vector<u8>& rgba) {
     vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
+    const bool inExport = lastExportSlot_ >= 0 && static_cast<size_t>(lastExportSlot_) < exportImages_.size();
+    if (!inExport && !resolve_.image) return false;   // (no frame drawn yet)
     const VkDeviceSize size = static_cast<VkDeviceSize>(width_) * height_ * 4;
     Buffer b = createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     if (!b.buf) return false;

@@ -143,7 +143,7 @@ struct InstanceData {
     X(CreateDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateSampler) X(CreateImage)               \
     X(DestroyImage) X(CreateImageView) X(DestroyImageView) X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory)  \
     X(BindImageMemory) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) X(MapMemory)   \
-    X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdDraw) X(CmdDrawIndexed) X(QueueSubmit) X(QueueSubmit2)                \
+    X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(CmdDrawIndexed) X(QueueSubmit) X(QueueSubmit2)                \
     X(QueueSubmit2KHR) X(QueueWaitIdle) X(DeviceWaitIdle) X(DestroyDescriptorPool) X(DestroyDescriptorSetLayout) X(DestroySampler) \
     X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(ResetCommandBuffer) X(ResetCommandPool)        \
     X(DestroyCommandPool) X(CreateCommandPool) X(EndCommandBuffer) X(CmdPipelineBarrier) X(GetDeviceQueue2)
@@ -155,6 +155,15 @@ struct DeviceData {
     PFN_vkGetDeviceProcAddr gdpa = nullptr;
     PFN_vkSetDeviceLoaderData setLoaderData = nullptr;   // our own command buffers get the loader's dispatch with it
     bool samplesSubsampled = false;      // VK_EXT_fragment_density_map is on: Frame Home's foveated frames read as made
+    // render passes, watched only for the draw trace (core or KHR, whichever the device has)
+    PFN_vkCmdBeginRenderPass CmdBeginRenderPass = nullptr;
+    PFN_vkCmdEndRenderPass CmdEndRenderPass = nullptr;
+    PFN_vkCmdBeginRenderPass2 CmdBeginRenderPass2 = nullptr;
+    PFN_vkCmdEndRenderPass2 CmdEndRenderPass2 = nullptr;
+    PFN_vkCmdBeginRendering CmdBeginRendering = nullptr;
+    PFN_vkCmdEndRendering CmdEndRendering = nullptr;
+    PFN_vkCmdNextSubpass CmdNextSubpass = nullptr;
+    PFN_vkCmdNextSubpass2 CmdNextSubpass2 = nullptr;
 #define FH_DECL(n) PFN_vk##n n = nullptr;
     FH_DEVICE_FUNCS(FH_DECL)
 #undef FH_DECL
@@ -184,6 +193,11 @@ struct TwinPipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     bool background = false;
+    // The background's second use: the home drawn again at the end of the pass, over SteamVR's windows where the
+    // frame's alpha says the home is in front of them (walls hiding windows). Blended by that alpha.
+    VkPipeline mask = VK_NULL_HANDLE;
+    bool dynViewport = false, dynScissor = false;   // (its viewport and scissor are set per draw: replayed so)
+    VkPipelineLayout maskLayout = VK_NULL_HANDLE;   // (the full-view mask's own layout when it came from a second build)
 };
 struct Twin { TwinPipeline plain, subsampled; };
 std::unordered_map<VkPipeline, Twin> g_twins;             // Aurora pipeline -> ours
@@ -214,8 +228,19 @@ uint32_t starsIndexCount() {
     return n;
 }
 std::unordered_map<VkCommandBuffer, VkPipeline> g_bound;   // graphics pipeline bound per command buffer
+// What the compositor last set per command buffer, kept to draw the windows' mask again at the pass's end with each
+// eye's state as the background had it: its set 0 bind (one set, with its dynamic offsets), viewport and scissor.
+struct Set0Bind { VkDescriptorSet set = VK_NULL_HANDLE; std::vector<uint32_t> offsets; };
+struct CbState { Set0Bind set0; VkViewport viewport{}; VkRect2D scissor{}; bool hasViewport = false, hasScissor = false; uint32_t subpass = 0; };
+std::unordered_map<VkCommandBuffer, CbState> g_cbState;
+// (subpass: the one the background was drawn in; the mask is drawn at that subpass's end, its pipeline made for it)
+struct MaskDraw { TwinPipeline k; Set0Bind set0; VkViewport viewport{}; VkRect2D scissor{}; VkDescriptorSet set = VK_NULL_HANDLE; uint32_t uboOffset = 0; uint32_t subpass = 0; };
+std::unordered_map<VkCommandBuffer, std::vector<MaskDraw>> g_maskDraws;   // this pass's backgrounds, to mask at its end
 std::unordered_map<VkPipeline, std::string> g_names;       // vertex + fragment shader names (trace)
 std::atomic<int> g_traceDraws{0};                           // ~/frame-home/layer/trace: log this many draws
+// (statTick: counts logged every 10 s)
+std::atomic<uint32_t> g_statHome{0}, g_statBackground{0}, g_statCamera{0}, g_statHidden{0}, g_statMask{0}, g_statMaskSkipped{0}, g_statSecondary{0};
+std::atomic<uint64_t> g_statNext{0};
 std::atomic<bool> g_off{false};
 std::atomic<bool> g_useSteamVr{false};
 std::atomic<bool> g_startedOff{false};   // off as this compositor started: none of our pipelines exist
@@ -889,6 +914,36 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice d, VkPipelineCac
                     return TwinPipeline();
                 }
                 t.background = useBackground;
+                if (useBackground && ci[i].pColorBlendState && ci[i].pColorBlendState->attachmentCount >= 1 &&
+                    ci[i].pColorBlendState->pAttachments) {
+                    // the mask: the same, its fragment shader in mask mode (spec constant 0), blended by its alpha
+                    const int one = 1;
+                    VkSpecializationMapEntry me = {0, 0, sizeof(int)};
+                    VkSpecializationInfo si = {1, &me, sizeof(int), &one};
+                    std::vector<VkPipelineShaderStageCreateInfo> ms = stages;
+                    ms[fsIndex].pSpecializationInfo = &si;
+                    VkPipelineColorBlendStateCreateInfo cb = *ci[i].pColorBlendState;
+                    std::vector<VkPipelineColorBlendAttachmentState> att(cb.pAttachments, cb.pAttachments + cb.attachmentCount);
+                    att[0].blendEnable = VK_TRUE;
+                    att[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA; att[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                    att[0].colorBlendOp = VK_BLEND_OP_ADD;
+                    att[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO; att[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                    att[0].alphaBlendOp = VK_BLEND_OP_ADD;
+                    att[0].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+                    cb.pAttachments = att.data();
+                    VkGraphicsPipelineCreateInfo mci = tci;
+                    mci.pStages = ms.data();
+                    mci.pColorBlendState = &cb;
+                    if (dd->CreateGraphicsPipelines(d, c, 1, &mci, nullptr, &t.mask) != VK_SUCCESS) {
+                        t.mask = VK_NULL_HANDLE;
+                        logf("windows' mask pipeline failed: walls won't hide windows");
+                    }
+                    if (const VkPipelineDynamicStateCreateInfo* dy = ci[i].pDynamicState)
+                        for (uint32_t k = 0; k < dy->dynamicStateCount; ++k) {
+                            t.dynViewport |= dy->pDynamicStates[k] == VK_DYNAMIC_STATE_VIEWPORT;
+                            t.dynScissor |= dy->pDynamicStates[k] == VK_DYNAMIC_STATE_SCISSOR;
+                        }
+                }
                 return t;
             };
             auto makeWithFallback = [&](VkDescriptorSetLayout ourSet) {
@@ -897,13 +952,25 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice d, VkPipelineCac
                     if (full.pipeline) return full;
                     logf("full-view Frame Home pipeline failed, using Aurora's geometry");
                 }
-                return makeTwin(ourSet, false);
+                TwinPipeline t = makeTwin(ourSet, false);
+                if (t.pipeline && g_ours.backgroundVertex && ci[i].pRasterizationState) {
+                    // the windows' mask is full view whichever piece the home is drawn through: take it from a
+                    // full-view build of the same pipeline (same sets, so bound with either layout)
+                    TwinPipeline full = makeTwin(ourSet, true);
+                    if (full.pipeline) dd->DestroyPipeline(d, full.pipeline, nullptr);
+                    if (full.mask) {
+                        t.mask = full.mask; t.maskLayout = full.layout;
+                        t.dynViewport = full.dynViewport; t.dynScissor = full.dynScissor;
+                    } else if (full.layout) dd->DestroyPipelineLayout(d, full.layout, nullptr);
+                }
+                return t;
             };
             Twin t;
             t.plain = makeWithFallback(g_ours.setLayout);
             if (!t.plain.pipeline) { logf("twin for %s failed: left alone", fs.c_str()); continue; }
             if (g_ours.setLayoutSubsampled) t.subsampled = makeWithFallback(g_ours.setLayoutSubsampled);
             std::lock_guard<std::mutex> l(g_mutex);
+            if (!t.plain.mask) logf("no windows' mask for %s: walls won't hide windows through it", fs.c_str());
             g_twins[out[i]] = t;
             logf("Aurora pipeline %s: Frame Home twin ready%s", fs.c_str(), t.subsampled.pipeline ? " (plain and subsampled frames)" : "");
         } else if (fs.find("aurora") != std::string::npos || vs.find("floor") != std::string::npos || vs == "distort_panorama_vs") {
@@ -929,9 +996,73 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice d, VkPipeline p, const VkAll
     }
     for (const TwinPipeline& k : {t.plain, t.subsampled}) {
         if (k.pipeline) dd->DestroyPipeline(d, k.pipeline, nullptr);
+        if (k.mask) dd->DestroyPipeline(d, k.mask, nullptr);
         if (k.layout) dd->DestroyPipelineLayout(d, k.layout, nullptr);
+        if (k.maskLayout) dd->DestroyPipelineLayout(d, k.maskLayout, nullptr);
     }
     dd->DestroyPipeline(d, p, a);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first,
+                                                 uint32_t n, const VkDescriptorSet* sets, uint32_t nOff, const uint32_t* offs) {
+    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && first == 0 && n >= 1) {
+        std::lock_guard<std::mutex> l(g_mutex);
+        Set0Bind& b = g_cbState[cb].set0;
+        // one set: all its dynamic offsets are set 0's. More: which are set 0's isn't known here, so none is kept.
+        b.set = n == 1 ? sets[0] : VK_NULL_HANDLE;
+        b.offsets.assign(offs, offs + (n == 1 ? nOff : 0));
+    }
+    dev(cb)->CmdBindDescriptorSets(cb, bp, layout, first, n, sets, nOff, offs);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* v) {
+    if (first == 0 && n >= 1) { std::lock_guard<std::mutex> l(g_mutex); CbState& c = g_cbState[cb]; c.viewport = v[0]; c.hasViewport = true; }
+    dev(cb)->CmdSetViewport(cb, first, n, v);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D* r) {
+    if (first == 0 && n >= 1) { std::lock_guard<std::mutex> l(g_mutex); CbState& c = g_cbState[cb]; c.scissor = r[0]; c.hasScissor = true; }
+    dev(cb)->CmdSetScissor(cb, first, n, r);
+}
+
+// Walls hiding windows: Frame Home's frame says (in its alpha) where the home is in front of a window; at the end of the
+// pass that drew the home's background (after SteamVR's windows), the home is drawn again there, over them, with each
+// eye's state as its background had it. Only while Frame Home says its alpha is that mask.
+bool windowMaskOn() {
+    std::lock_guard<std::mutex> ol(g_oursMutex);
+    return g_ours.state && envshare::windowMask(g_ours.state, g_ours.stateSize);
+}
+
+void drawWindowMask(VkCommandBuffer cb) {
+    std::vector<MaskDraw> draws;
+    CbState now;
+    VkPipeline original = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> l(g_mutex);
+        auto it = g_maskDraws.find(cb);
+        if (it == g_maskDraws.end() || it->second.empty()) return;
+        now = g_cbState[cb];
+        for (const MaskDraw& m : it->second) if (m.subpass == now.subpass) draws.push_back(m);
+        it->second.clear();
+        if (draws.empty()) return;
+        original = g_bound[cb];
+    }
+    if (!windowMaskOn()) { ++g_statMaskSkipped; return; }
+    g_statMask += static_cast<uint32_t>(draws.size());
+    DeviceData* dd = dev(cb);
+    for (const MaskDraw& m : draws) {
+        dd->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.k.mask);
+        if (m.k.dynViewport) dd->CmdSetViewport(cb, 0, 1, &m.viewport);
+        if (m.k.dynScissor) dd->CmdSetScissor(cb, 0, 1, &m.scissor);
+        dd->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.k.layout, 0, 1, &m.set0.set,
+                                  static_cast<uint32_t>(m.set0.offsets.size()), m.set0.offsets.data());
+        dd->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m.k.layout, 1, 1, &m.set, 1, &m.uboOffset);
+        dd->CmdDraw(cb, kBackgroundVertices, 1, 0, 0);
+    }
+    // (the compositor's state as it left it)
+    if (original) dd->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
+    if (now.hasViewport) dd->CmdSetViewport(cb, 0, 1, &now.viewport);
+    if (now.hasScissor) dd->CmdSetScissor(cb, 0, 1, &now.scissor);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
@@ -953,7 +1084,7 @@ int drawAction(VkCommandBuffer cb, Twin& t, VkDescriptorSet& set, bool& subsampl
         auto it = g_bound.find(cb);
         if (it == g_bound.end()) return 0;
         p = it->second;
-        if (g_camera.count(p)) { g_cameraNs.store(envshare::nowNs()); return 0; }
+        if (g_camera.count(p)) { g_cameraNs.store(envshare::nowNs()); ++g_statCamera; return 0; }
         auto tw = g_twins.find(p);
         if (tw != g_twins.end()) t = tw->second;
         skip = g_skip.count(p) != 0;
@@ -996,10 +1127,42 @@ void drawTwin(VkCommandBuffer cb, const Twin& t, VkDescriptorSet set, bool subsa
     dd->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, k.layout, 1, 1, &set, 1, &uboOffset);
     if (k.background) dd->CmdDraw(cb, kBackgroundVertices, 1, 0, 0);
     else draw();
+    {   // each eye's state as the home was drawn with it, kept for the windows' mask at the subpass's end (drawWindowMask)
+        std::lock_guard<std::mutex> l(g_mutex);
+        const TwinPipeline& mk = k;
+        const CbState& c = g_cbState[cb];
+        if (mk.mask && c.set0.set &&
+            (!mk.dynViewport || c.hasViewport) && (!mk.dynScissor || c.hasScissor)) {
+            std::vector<MaskDraw>& v = g_maskDraws[cb];
+            const bool same = std::any_of(v.begin(), v.end(), [&](const MaskDraw& m) {
+                return m.subpass == c.subpass && m.viewport.x == c.viewport.x && m.viewport.y == c.viewport.y &&
+                       m.scissor.offset.x == c.scissor.offset.x;   // (once per eye: the first piece's state)
+            });
+            if (!same && v.size() < 8) v.push_back({mk, c.set0, c.viewport, c.scissor, set, uboOffset, c.subpass});
+        }
+    }
     dd->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
 }
 
+// Counts logged every 10 s: what was drawn, to see from the log alone whether the home, the cameras and the windows'
+// mask are on (the trace shows single draws; this, how it's going).
+void statTick() {
+    const uint64_t now = envshare::nowNs();
+    uint64_t next = g_statNext.load();
+    if (now < next) return;
+    const uint64_t was = next;
+    if (!g_statNext.compare_exchange_strong(next, now + 10000000000ull)) return;
+    next = was;
+    if (!next) return;   // (the first: start counting)
+    logf("last 10 s: home draws %u (background %u), hidden %u, camera %u, windows' mask %u (not drawn %u), in secondary buffers %u",
+         g_statHome.exchange(0), g_statBackground.exchange(0), g_statHidden.exchange(0), g_statCamera.exchange(0), g_statMask.exchange(0),
+         g_statMaskSkipped.exchange(0), g_statSecondary.exchange(0));
+}
+
 void traceDraw(VkCommandBuffer cb, const char* kind, uint32_t n, int action) {
+    if (action == 1 || action == 3) ++g_statHome;
+    if (action == 3) ++g_statBackground;
+    if (action == 2) ++g_statHidden;
     if (g_traceDraws.load() <= 0) return;
     --g_traceDraws;
     std::string name;
@@ -1011,6 +1174,47 @@ void traceDraw(VkCommandBuffer cb, const char* kind, uint32_t n, int action) {
     const char* result = action == 3 ? "HOME full view" : action == 1 ? "HOME" : action == 2 ? "hidden" : "kept";
     logf("  %s %u [%s] %s", kind, n, result, name.c_str());
 }
+
+// Render passes: passed straight through; with the trace on they're logged, to see which pass
+// the windows are drawn in relative to the home's background.
+void forgetMask(VkCommandBuffer cb) {   // (a pass begins: its first subpass)
+    std::lock_guard<std::mutex> l(g_mutex);
+    auto it = g_maskDraws.find(cb);
+    if (it != g_maskDraws.end()) it->second.clear();
+    g_cbState[cb].subpass = 0;
+}
+void nextSubpass(VkCommandBuffer cb) { std::lock_guard<std::mutex> l(g_mutex); ++g_cbState[cb].subpass; }
+
+void tracePass(const char* what, const VkRect2D* area, uint32_t colors) {
+    if (g_traceDraws.load() <= 0) return;
+    if (area) logf("  %s %ux%u at %d,%d, %u color", what, area->extent.width, area->extent.height, area->offset.x, area->offset.y, colors);
+    else logf("  %s", what);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi, VkSubpassContents c) {
+    tracePass("pass begin", &bi->renderArea, bi->clearValueCount);
+    forgetMask(cb);
+    dev(cb)->CmdBeginRenderPass(cb, bi, c);
+}
+VKAPI_ATTR void VKAPI_CALL CmdEndRenderPass(VkCommandBuffer cb) { tracePass("pass end", nullptr, 0); drawWindowMask(cb); dev(cb)->CmdEndRenderPass(cb); }
+VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass2(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi, const VkSubpassBeginInfo* si) {
+    tracePass("pass2 begin", &bi->renderArea, bi->clearValueCount);
+    forgetMask(cb);
+    dev(cb)->CmdBeginRenderPass2(cb, bi, si);
+}
+VKAPI_ATTR void VKAPI_CALL CmdEndRenderPass2(VkCommandBuffer cb, const VkSubpassEndInfo* ei) { tracePass("pass2 end", nullptr, 0); drawWindowMask(cb); dev(cb)->CmdEndRenderPass2(cb, ei); }
+VKAPI_ATTR void VKAPI_CALL CmdNextSubpass(VkCommandBuffer cb, VkSubpassContents c) {
+    tracePass("next subpass", nullptr, 0); drawWindowMask(cb); nextSubpass(cb); dev(cb)->CmdNextSubpass(cb, c);
+}
+VKAPI_ATTR void VKAPI_CALL CmdNextSubpass2(VkCommandBuffer cb, const VkSubpassBeginInfo* bi, const VkSubpassEndInfo* ei) {
+    tracePass("next subpass2", nullptr, 0); drawWindowMask(cb); nextSubpass(cb); dev(cb)->CmdNextSubpass2(cb, bi, ei);
+}
+VKAPI_ATTR void VKAPI_CALL CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
+    tracePass("rendering begin", &ri->renderArea, ri->colorAttachmentCount);
+    forgetMask(cb);
+    dev(cb)->CmdBeginRendering(cb, ri);
+}
+VKAPI_ATTR void VKAPI_CALL CmdEndRendering(VkCommandBuffer cb) { tracePass("rendering end", nullptr, 0); drawWindowMask(cb); dev(cb)->CmdEndRendering(cb); }
 
 VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
     Twin t;
@@ -1089,15 +1293,20 @@ VKAPI_ATTR void VKAPI_CALL FreeCommandBuffers(VkDevice d, VkCommandPool pool, ui
         }
         std::lock_guard<std::mutex> l(g_mutex);
         g_bound.erase(cbs[i]);   // (a handle the driver hands out again is a new command buffer)
+        g_cbState.erase(cbs[i]);
+        g_maskDraws.erase(cbs[i]);
     }
     dev(d)->FreeCommandBuffers(d, pool, n, cbs);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
+    if (bi && (bi->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) ++g_statSecondary;
     forgetCommandBuffer(cb);   // (begin resets a recorded one: what it drew before is gone)
     {
         std::lock_guard<std::mutex> l(g_mutex);
         g_bound.erase(cb);
+        g_cbState.erase(cb);
+        g_maskDraws.erase(cb);
     }
     return dev(cb)->BeginCommandBuffer(cb, bi);
 }
@@ -1187,6 +1396,7 @@ uint32_t queueFamilyOf(VkQueue q) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo* si, VkFence f) {
+    statTick();
     onSubmit(q);
     DeviceData* dd = dev(q);
     if (!g_imported) return dd->QueueSubmit(q, n, si, f);   // (nothing of ours drawn: no frames imported)
@@ -1362,6 +1572,13 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceC
 #define FH_LOAD(n) dd.n = reinterpret_cast<PFN_vk##n>(gdpa(*out, "vk" #n));
     FH_DEVICE_FUNCS(FH_LOAD)
 #undef FH_LOAD
+#define FH_LOAD2(n, alt) dd.n = reinterpret_cast<PFN_vk##n>(gdpa(*out, "vk" #n)); \
+    if (!dd.n) dd.n = reinterpret_cast<PFN_vk##n>(gdpa(*out, alt));
+    FH_LOAD2(CmdBeginRenderPass, "vkCmdBeginRenderPass") FH_LOAD2(CmdEndRenderPass, "vkCmdEndRenderPass")
+    FH_LOAD2(CmdBeginRenderPass2, "vkCmdBeginRenderPass2KHR") FH_LOAD2(CmdEndRenderPass2, "vkCmdEndRenderPass2KHR")
+    FH_LOAD2(CmdBeginRendering, "vkCmdBeginRenderingKHR") FH_LOAD2(CmdEndRendering, "vkCmdEndRenderingKHR")
+    FH_LOAD2(CmdNextSubpass, "vkCmdNextSubpass") FH_LOAD2(CmdNextSubpass2, "vkCmdNextSubpass2KHR")
+#undef FH_LOAD2
     {
         std::lock_guard<std::mutex> l(g_mutex);
         auto it = g_instances.find(key(pd));                 // a physical device carries its instance's dispatch key
@@ -1433,6 +1650,14 @@ PFN_vkVoidFunction intercept(const char* name) {
     FH_HOOK(CmdBindPipeline) FH_HOOK(CmdDraw) FH_HOOK(CmdDrawIndexed) FH_HOOK(QueueSubmit)
     FH_HOOK(AllocateCommandBuffers) FH_HOOK(FreeCommandBuffers) FH_HOOK(BeginCommandBuffer) FH_HOOK(ResetCommandBuffer)
     FH_HOOK(ResetCommandPool) FH_HOOK(DestroyCommandPool) FH_HOOK(GetDeviceQueue) FH_HOOK(GetDeviceQueue2)
+    FH_HOOK(CmdBeginRenderPass) FH_HOOK(CmdEndRenderPass) FH_HOOK(CmdBeginRenderPass2) FH_HOOK(CmdEndRenderPass2)
+    FH_HOOK(CmdBeginRendering) FH_HOOK(CmdEndRendering)
+    FH_HOOK(CmdBindDescriptorSets) FH_HOOK(CmdSetViewport) FH_HOOK(CmdSetScissor) FH_HOOK(CmdNextSubpass) FH_HOOK(CmdNextSubpass2)
+    if (!std::strcmp(name, "vkCmdNextSubpass2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(CmdNextSubpass2);
+    if (!std::strcmp(name, "vkCmdBeginRenderPass2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(CmdBeginRenderPass2);
+    if (!std::strcmp(name, "vkCmdEndRenderPass2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(CmdEndRenderPass2);
+    if (!std::strcmp(name, "vkCmdBeginRenderingKHR")) return reinterpret_cast<PFN_vkVoidFunction>(CmdBeginRendering);
+    if (!std::strcmp(name, "vkCmdEndRenderingKHR")) return reinterpret_cast<PFN_vkVoidFunction>(CmdEndRendering);
 #undef FH_HOOK
     if (!std::strcmp(name, "vkQueueSubmit2") || !std::strcmp(name, "vkQueueSubmit2KHR")) return reinterpret_cast<PFN_vkVoidFunction>(QueueSubmit2);
     return nullptr;

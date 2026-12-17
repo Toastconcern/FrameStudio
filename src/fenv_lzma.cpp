@@ -105,11 +105,11 @@ bool fenvLzmaCompress(const uint8_t* data, size_t size, std::vector<uint8_t>& ou
     return true;
 }
 
-bool fenvLzmaDecompress(const uint8_t* data, size_t size, std::vector<uint8_t>& out, std::string& error) {
+bool fenvLzmaDecompress(const uint8_t* data, size_t size, std::vector<uint8_t>& out, std::string& error, uint64_t maxOut) {
     if (!data || !fenvLzmaIsStream(data, size)) { error = "not an LZMA stream"; return false; }
     // The sizes in the header are the file's word: a damaged one must not make us allocate terabytes. A real scene
     // is a few hundred MB and packs at most a few times smaller; 1000x the packed size (or 8 GB) is never one.
-    const uint64_t cap = std::min<uint64_t>(uint64_t(8) << 30, static_cast<uint64_t>(size) * 1000 + (1u << 20));
+    const uint64_t cap = std::min<uint64_t>({uint64_t(8) << 30, static_cast<uint64_t>(size) * 1000 + (1u << 20), maxOut});
     struct Part { const uint8_t* props; uint64_t raw, packed; const uint8_t* src; size_t at; };
     std::vector<Part> parts;
     uint64_t total = 0;

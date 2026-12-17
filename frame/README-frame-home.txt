@@ -1,51 +1,38 @@
 Frame Home for the Steam Frame
 ==============================
 
-Frame Home replaces SteamVR's own environment on the Steam Frame with your homes (Meta Quest homes converted by
-Frame Studio, or any .fenv environment). This folder installs it without Frame Studio.
+Frame Home shows your environments on the Steam Frame in place of SteamVR's own.
 
-What you need
--------------
-- The Steam Frame with developer mode and SSH turned on, on the same network as your computer.
-- SSH access to it: the headset's developer key in your SSH settings, or its password.
-  The headset's address is "frame" when an entry of that name is in your ~/.ssh/config (or the network knows it by
-  that name); otherwise use its IP address, e.g. steamos@192.168.1.50.
 
-Install from a Windows PC
--------------------------
-Double-click "Install Frame Home.bat" and type the headset's address (Enter keeps the one shown).
-To copy environments to the headset at the same time, drop .fenv files (or .fbundle bundles) onto
-"Install Frame Home.bat".
-(Needs Windows' OpenSSH Client, under Settings > Apps > Optional features, or Git for Windows.)
+Install on the headset (easiest)
+--------------------------------
+In Desktop Mode, run FrameHome-setup.sh from the release page, or "sh payload/manage.sh" from this folder.
+Choose Install. Run it again to update or uninstall.
 
-Install from Linux or macOS
----------------------------
-    sh install-frame-home.sh --host steamos@frame [environment.fenv | bundle.fbundle ...]
 
-The first .fenv given is the one shown.
+Install from a computer (needs SSH on the headset)
+--------------------------------------------------
+Windows:        double-click "Install Frame Home.bat" (drop .fenv files on it to copy them too)
+Linux / macOS:  double-click install-frame-home.sh, or: sh install-frame-home.sh --host steamos@frame my.fenv
 
-Install on the headset itself
------------------------------
-Copy this folder to the headset (Desktop Mode), open a terminal (Konsole) in it and run:
 
-    sh payload/install.sh
+Add environments
+----------------
+Put .fenv files in ~/frame-home/envs on the headset. Switch them in the Steam menu's Environments panel.
 
-Put .fenv environments in ~/frame-home/envs; the Environments panel in the Steam menu lists them.
-
-Bundles
--------
-A .fbundle holds several environments in one file, to share or install together (Frame Studio or
-"fenv-tool bundle" makes them). Copied into ~/frame-home/envs (the installers do that), it is unpacked there by the
-Environments panel into its .fenv environments, each listed on its own, and then deleted. An environment already
-there is kept: the same one is skipped, a different one of the same name gets the bundle's as "name 2". A bundle
-never changes which environment is shown.
 
 Uninstall
 ---------
-    sh install-frame-home.sh --uninstall              (Linux / macOS)
-    powershell -ExecutionPolicy Bypass -File install-frame-home.ps1 -Uninstall   (Windows)
-    sh payload/install.sh uninstall                   (on the headset)
+On the headset:  open "Frame Home" in the app menu, choose Uninstall
+Windows:         double-click "Uninstall Frame Home.bat"
+Linux / macOS:   sh install-frame-home.sh --uninstall
 
-SteamVR's own environment comes back; your environments in ~/frame-home stay.
-If anything goes wrong, creating the file ~/frame-home/layer/off on the headset turns Frame Home off at once
-(SteamVR's environment shows after its next start).
+It asks whether to keep your environments, then removes everything else.
+
+
+Turn it off
+-----------
+On the headset: touch ~/frame-home/layer/off   (delete the file to turn it back on)
+
+
+More: https://github.com/Toastconcern/FrameStudio/blob/main/docs/install-frame-home.md

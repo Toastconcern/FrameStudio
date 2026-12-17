@@ -348,7 +348,7 @@ inline SceneConstants sceneConstants(const std::map<std::string, ShaderProgramSr
                 // HSR's derived lightUniforms: these five are 1 (byte 112-156, 168-172), all else zero.
                 const bool one = mn == "iblreflectiontint" || mn == "ibldiffusetint" || mn == "externalaverageluminance" ||
                                  mn == "iblreflectionmaxadaptationfactor" || mn == "iblreflectionluminanceinverse";
-                if (!one || m.integer || m.offset + m.size > lightSize) continue;
+                if (!one || m.integer || uint64_t(m.offset) + m.size > lightSize) continue;   // (64-bit: no wrap)
                 const float v = 1.0f;
                 for (uint32_t k = 0; k * 4 < m.size; ++k) std::memcpy(&sc.light[m.offset + k * 4], &v, 4);
             }
@@ -359,8 +359,8 @@ inline SceneConstants sceneConstants(const std::map<std::string, ShaderProgramSr
         const std::string n = lc(m.name);
         const bool perFrame = contains(n, "clipfromworld") || contains(n, "viewfromworld") || contains(n, "worldcamerapos") || n == "fogcolor" ||
                               n == "fogstart" || n == "fogdensity" || n == "time" || n == "worldtime" || contains(n, "viewportsize");
-        if (perFrame || m.offset + m.size > globalsSize) {
-            for (uint32_t k = m.offset; k < std::min(m.offset + m.size, globalsSize); ++k) sc.globalsFoldable[k] = 0;
+        if (perFrame || uint64_t(m.offset) + m.size > globalsSize) {
+            for (uint64_t k = m.offset; k < std::min<uint64_t>(uint64_t(m.offset) + m.size, globalsSize); ++k) sc.globalsFoldable[k] = 0;
             continue;
         }
         const float one = 1;

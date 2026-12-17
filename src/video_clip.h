@@ -21,6 +21,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -72,6 +73,13 @@ struct VideoClip {
             return fail("damaged video index");
         if (!width || !height || width > 8192 || height > 8192 || !frames || frames > 10000000 || !(fps > 0 && fps <= 240) ||
             channels > 2 || (channels && rate != kRate) || packets > 100000000)
+            return fail("damaged video index");
+        // Counts no bigger than the file could hold (each frame's entry is 12 bytes of index, each packet 4), and sound
+        // no longer than the picture: a made-up header can't ask for gigabytes before a byte of it is read.
+        std::error_code sec;
+        const uint64_t fileSize = std::filesystem::file_size(std::filesystem::path(file), sec);
+        if (sec || indexAt >= fileSize || uint64_t(frames) * 12 + uint64_t(packets) * 4 > fileSize - indexAt ||
+            samples > static_cast<uint64_t>((frames / static_cast<double>(fps) + 10) * kRate) || preSkip > kRate)
             return fail("damaged video index");
         spans.resize(frames);
         for (Span& s : spans)
@@ -125,6 +133,7 @@ struct VideoClip {
         std::vector<short> block(static_cast<size_t>(5760) * channels);
         pcm.reserve(static_cast<size_t>(samples + preSkip) * channels);
         for (uint32_t p = 0; p < packets; ++p) {
+            if (packetBytes[p] > 1275 * 3 * 6) break;   // (no Opus packet is bigger: a damaged one ends the sound)
             packet.resize(packetBytes[p]);
             if (!f.read(reinterpret_cast<char*>(packet.data()), static_cast<std::streamsize>(packet.size()))) break;
             const int n = opus_decode(dec, packet.data(), static_cast<opus_int32>(packet.size()), block.data(), 5760, 0);

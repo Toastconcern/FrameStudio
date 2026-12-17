@@ -115,7 +115,7 @@ target_include_directories(opusfile PUBLIC "${TP}/opusfile/include" PRIVATE "${T
 target_compile_definitions(opusfile PRIVATE OP_DISABLE_HTTP)
 target_link_libraries(opusfile PUBLIC opus ogg)
 
-# The window: Win32 on Windows; GLFW (X11 on Linux, Cocoa on macOS) elsewhere.
+# The window: Win32 on Windows; GLFW (Wayland or X11 on Linux, Cocoa on macOS) elsewhere.
 if(WIN32)
     set(STUDIO_IMGUI_BACKEND "${TP}/imgui/backends/imgui_impl_win32.cpp")
     set(STUDIO_PLATFORM platform_win32.cpp)
@@ -124,8 +124,30 @@ else()
     set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
     set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
-    # (Wayland sessions run it through XWayland; GLFW's own Wayland backend needs wayland-scanner to build)
-    set(GLFW_BUILD_WAYLAND OFF CACHE BOOL "" FORCE)
+    # Native Wayland when this computer can build it (wayland-scanner, wayland-client and xkbcommon headers): sharp
+    # at any display scale, where XWayland draws a blurry upscale. GLFW opens the Wayland libraries at run time, so the
+    # same program still runs on an X11-only desktop; FRAME_STUDIO_X11=1 forces XWayland. Without the headers: X11.
+    if(NOT APPLE)
+        set(STUDIO_WAYLAND AUTO CACHE STRING "Build GLFW's Wayland backend: AUTO (when its build tools are here), ON or OFF")
+        set(STUDIO_WAYLAND_OK OFF)
+        if(NOT STUDIO_WAYLAND STREQUAL "OFF")
+            find_package(PkgConfig QUIET)
+            find_program(STUDIO_WAYLAND_SCANNER wayland-scanner)
+            if(PKG_CONFIG_FOUND AND STUDIO_WAYLAND_SCANNER)
+                pkg_check_modules(STUDIO_WL QUIET wayland-client>=0.2.7 wayland-cursor wayland-egl xkbcommon>=0.5.0)
+                if(STUDIO_WL_FOUND)
+                    set(STUDIO_WAYLAND_OK ON)
+                endif()
+            endif()
+            if(NOT STUDIO_WAYLAND_OK AND STUDIO_WAYLAND STREQUAL "ON")
+                message(FATAL_ERROR "STUDIO_WAYLAND=ON, but wayland-scanner or the wayland/xkbcommon headers are missing")
+            endif()
+        endif()
+        set(GLFW_BUILD_WAYLAND ${STUDIO_WAYLAND_OK} CACHE BOOL "" FORCE)
+        if(STUDIO_WAYLAND_OK)
+            message(STATUS "Frame Studio window: Wayland too (chosen at run time)")
+        endif()
+    endif()
     add_subdirectory("${TP}/glfw" glfw EXCLUDE_FROM_ALL)
     set(STUDIO_IMGUI_BACKEND "${TP}/imgui/backends/imgui_impl_glfw.cpp")
     set(STUDIO_PLATFORM platform_posix.cpp "${TP}/tinyfiledialogs/tinyfiledialogs.c")
@@ -200,7 +222,7 @@ else()
     target_link_libraries(frame-studio PRIVATE glfw Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
 # The app icon (art/icon): a Windows resource, the macOS bundle's .icns, and on Linux a PNG beside the program
-# that the window sets as its icon.
+# that the window sets as its icon (X11)...
 if(WIN32)
     # The manifest (paths over 260 characters), merged into the program's: from the build folder, since mt.exe can't
     # open it from a network path such as \\wsl.localhost (a source folder in WSL).
@@ -211,8 +233,18 @@ elseif(APPLE)
     target_sources(frame-studio PRIVATE "${STUDIO_ICNS}")
     set_source_files_properties("${STUDIO_ICNS}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 else()
+    # ...and icons/, every size, which Studio installs into the desktop's icon theme (platform::registerDesktop): the
+    # task bar, Alt+Tab and the app menu (Wayland has no per-window icon: it looks the app up by its .desktop file) and
+    # Frame environments in the file browser.
+    set(STUDIO_ICON_FILES)
+    foreach(size 16 24 32 48 64 128 256 512)
+        list(APPEND STUDIO_ICON_FILES "${ROOT}/art/icon/frame-studio-${size}.png")
+    endforeach()
+    list(APPEND STUDIO_ICON_FILES "${ROOT}/art/icon/frame-studio.svg")
     add_custom_command(TARGET frame-studio POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ROOT}/art/icon/frame-studio-256.png" "$<TARGET_FILE_DIR:frame-studio>/frame-studio.png")
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ROOT}/art/icon/frame-studio-256.png" "$<TARGET_FILE_DIR:frame-studio>/frame-studio.png"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:frame-studio>/icons"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${STUDIO_ICON_FILES} "$<TARGET_FILE_DIR:frame-studio>/icons/")
 endif()
 if(APPLE)
     set_target_properties(frame-studio PROPERTIES MACOSX_BUNDLE_BUNDLE_NAME "Frame Studio" MACOSX_BUNDLE_GUI_IDENTIFIER "com.framestudio.app"

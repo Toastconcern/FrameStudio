@@ -334,6 +334,8 @@ static bool loadFenv(const std::string& path, HslScene& scene, std::string& erro
     FenvManifest m;
     std::vector<std::string> sources, models;
     std::string edits;
+    static const bool sandboxed = (setModelSandbox(fenvCacheDir()), true);   // (its models read only their own folder)
+    (void)sandboxed;
     if (!fenvExtract(path, fenvCacheDir(), m, sources, models, edits, error)) return false;
     if (!m.scene.empty()) {
         std::ifstream f(std::filesystem::u8path(m.scene), std::ios::binary | std::ios::ate);
@@ -344,8 +346,8 @@ static bool loadFenv(const std::string& path, HslScene& scene, std::string& erro
         scene.sourceFiles.resize(scene.apkPaths.size());
         // video screens name their clip as its member ("videos/<file>"): now the file it was unpacked to
         const std::filesystem::path dir = std::filesystem::u8path(m.scene).parent_path();
-        for (MeshData& md : scene.meshes)
-            if (!md.video.empty()) md.video = (dir / std::filesystem::u8path(md.video)).u8string();
+        for (MeshData& md : scene.meshes)   // (a member name only: never a path out of the environment's folder)
+            if (!md.video.empty()) md.video = fenv_detail::safeMember(md.video) ? (dir / std::filesystem::u8path(md.video)).u8string() : std::string();
     } else {
         std::vector<std::string> all = sources;
         all.insert(all.end(), models.begin(), models.end());

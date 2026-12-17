@@ -26,6 +26,7 @@
 #include "scene_bake.h"
 #include "anim_bake.h"
 #include "visibility_bake.h"
+#include "schedule.h"
 #include "model_import.h"
 #include "video_screens.h"
 #include "video_convert.h"                // (before stb_image_write's implementation, below)
@@ -81,6 +82,7 @@ extern "C" int stbi_info_from_memory(const unsigned char* buffer, int len, int* 
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -367,6 +369,10 @@ struct Object {
     int category = 0;                   // Category (outliner group)
     std::string label;                  // display name (name minus the cook's Root_Xform_/SM_/LBG_ prefixes)
     std::vector<std::string> folders;   // where it sits in its file (MeshData::path), outermost first
+    int showFrom = -1, showTo = -1;     // shown only between these minutes of the day (-1: always)
+    bool grab = false;                  // grab-able in the headset: the creator turned it on (never automatic)
+    float mass = 1, bounce = 0.3f;      // ...its weight (kg) and bounce
+    bool timed() const { return showFrom >= 0 && showTo >= 0 && showFrom != showTo; }
 };
 
 // A Gaussian splat object (HslScene::splats, the same index): Studio's side of it. It moves as a whole, from a gizmo
@@ -444,19 +450,20 @@ struct UndoStep {
     bool hidden, deleted;
     int group = 0;                      // steps sharing a non-zero group undo / redo together (one click, one Ctrl+Z)
     std::shared_ptr<HomeWorld> world;   // a world-layer edit: the whole layer as it was (object fields unused)
+    std::shared_ptr<std::vector<AppSpot>> spots;   // ...and the app spots as they were
     std::shared_ptr<SoundState> sound;  // a sound edit: the sound as it was (object fields unused)
     int splat = -1;                     // a splat object's edit (pivot, hidden, deleted are its; object unused)
 };
 
 // The world layer's kinds of things (Studio's world editor).
-enum WorldKind { kSpawn, kSeat, kHotspot, kCollider, kGravity, kWorldKinds };
-const char* kWorldNames[kWorldKinds] = {"Spawns", "Seats", "Teleport Hotspots", "Walls & Surfaces", "Gravity Zones"};
+enum WorldKind { kSpawn, kSeat, kHotspot, kCollider, kGravity, kAppSpot, kWorldKinds };
+const char* kWorldNames[kWorldKinds] = {"Spawns", "Seats", "Teleport Hotspots", "Walls & Surfaces", "Gravity Zones", "App Spots"};
 
 // What the viewport can show, each with its own switch (View > Show, the explorer's World headers).
-enum ShowCat { kShowSpawns, kShowSeats, kShowHotspots, kShowFloors, kShowWalls, kShowSolidMeshes, kShowTriggers, kShowGravity, kShowWalkArea, kShowUnreached, kShowSteps, kShowCats };
+enum ShowCat { kShowSpawns, kShowSeats, kShowHotspots, kShowFloors, kShowWalls, kShowSolidMeshes, kShowTriggers, kShowGravity, kShowWalkArea, kShowUnreached, kShowSteps, kShowAppSpots, kShowCats };
 const char* kShowNames[kShowCats] = {"Spawn points", "Seats", "Teleport hotspots", "Drawn floors", "Surface shapes", "Surface & collider meshes", "Triggers", "Gravity zones", "Navmesh", "Floors out of reach",
-                                     "Steps & ledges"};
-const uint32_t kShowColors[kShowCats] = {0x3fd2ff, 0x5fe07a, 0xffd84a, 0x4cd964, 0xff7a2e, 0xffa033, 0x9a9a9a, 0xc07aff, 0x2ec756, 0x808080, 0xff3fa4};
+                                     "Steps & ledges", "App spots"};
+const uint32_t kShowColors[kShowCats] = {0x3fd2ff, 0x5fe07a, 0xffd84a, 0x4cd964, 0xff7a2e, 0xffa033, 0x9a9a9a, 0xc07aff, 0x2ec756, 0x808080, 0xff3fa4, 0xa0a0a6};
 
 // A gravity zone's kind (WorldGravity::Kind), as Studio names and explains it.
 const char* kGravityNames[3] = {"Direction", "Planet", "Walk on any surface"};
@@ -520,8 +527,8 @@ ImVec4 hex(uint32_t rgb, float a = 1.0f) {
 // everything drawn reads these, so changing them re-colours the whole editor.
 uint32_t kPanel = 0x1c1c1c, kList = 0x191919, kListAlt = 0x1e1e1e, kBar = 0x151515, kWidget = 0x2b2b2b;
 uint32_t kWidgetHover = 0x373737, kWidgetActive = 0x3d3d3d;
-uint32_t kBlue = 0x2f6fe0, kBlueHover = 0x4886ef, kBlueActive = 0x265cbb, kSelect = 0x293a5a;
-uint32_t kOrange = 0xffa033, kText = 0xe6e6e6, kDim = 0x9a9a9a, kHeading = 0xc3c3c3;
+uint32_t kBlue = 0x1677c9, kBlueHover = 0x1a8fe8, kBlueActive = 0x135f9f, kSelect = 0x1f3a52;
+uint32_t kAccent = 0x1a9fff, kText = 0xe6e6e6, kDim = 0x9a9a9a, kHeading = 0xc3c3c3;
 uint32_t kLine = 0x2f2f2f, kSplit = 0x0e0e0e;                       // hairlines between things, and the gutter between areas
 uint32_t kHeader = 0x1a1a1a, kPanelBox = 0x242424;                   // an area's header strip; a Properties panel's body
 uint32_t kPanelHead = 0x2a2a2a;                                      // ...and its header row (a little lighter, as Blender's)
@@ -534,6 +541,21 @@ uint32_t kScroll = 0x4a4a4a, kScrollHover = 0x5c5c5c, kScrollActive = 0x6d6d6d, 
 
 ImU32 col(uint32_t rgb, float a = 1.0f) { return ImGui::ColorConvertFloat4ToU32(hex(rgb, a)); }
 
+// Readable text whatever the theme: the WCAG contrast of two colours, and the text (white or near-black) that reads
+// best on a background.
+float luminance(uint32_t rgb) {
+    auto ch = [&](int sh) { const float c = ((rgb >> sh) & 0xFF) / 255.0f; return c <= 0.03928f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+    return 0.2126f * ch(16) + 0.7152f * ch(8) + 0.0722f * ch(0);
+}
+float contrast(uint32_t a, uint32_t b) {
+    const float la = luminance(a), lb = luminance(b);
+    return (std::max(la, lb) + 0.05f) / (std::min(la, lb) + 0.05f);
+}
+uint32_t readableOn(uint32_t bg) { return contrast(0xffffff, bg) >= contrast(0x111111, bg) ? 0xffffff : 0x111111; }
+bool g_lightTheme = false;      // the theme's background is light (Light, Paper): highlights are tints, text stays dark
+uint32_t kStrong = 0xffffff;    // emphasised text (a selected row, the open tab): white on dark themes, the darkest on light
+uint32_t kOnBlue = 0xffffff;    // text on a solid kBlue fill (primary buttons, the chosen segment, the time marker)
+
 // Blend two packed RGB colours (t: 0 = a, 1 = b). Used to derive the editor's many greys from a theme's few tokens.
 uint32_t mix(uint32_t a, uint32_t b, float t) {
     auto ch = [&](int sh) { const int x = (a >> sh) & 0xFF, y = (b >> sh) & 0xFF; return static_cast<uint32_t>(std::lround(x + (y - x) * t)) & 0xFF; };
@@ -545,9 +567,10 @@ struct ThemeDef {
     const char* name;
     uint32_t bg, panel, field, border, line, hover, text, muted, link, blue, blueHi, green, red, warn, warnHi;
 };
-// The MetaDB themes (css/style.css :root[data-theme]). Dark first (the default).
+// The MetaDB themes (css/style.css :root[data-theme]). Dark first (the default): the logo's colours, Steam blue
+// (#1A9FFF, a deeper shade under white text) on its #151515.
 const ThemeDef kThemes[] = {
-    {"Dark",        0x151515, 0x1c1c1c, 0x1c1c1c, 0x3d3d3d, 0x2f2f2f, 0x202020, 0xe6e6e6, 0x9a9a9a, 0x7fb3f2, 0x2f6fe0, 0x4886ef, 0x74c98c, 0xef8078, 0xc2352a, 0xd4463a},
+    {"Dark",        0x151515, 0x1c1c1c, 0x1c1c1c, 0x3d3d3d, 0x2f2f2f, 0x202020, 0xe6e6e6, 0x9a9a9a, 0x1a9fff, 0x1677c9, 0x1a8fe8, 0x74c98c, 0xef8078, 0xc2352a, 0xd4463a},
     {"Midnight",    0x0e1626, 0x152034, 0x152034, 0x3d5177, 0x243350, 0x1b2840, 0xb8c2d4, 0x8794ab, 0x8fbcf5, 0x2f6fe0, 0x4886ef, 0x7fd396, 0xf08b83, 0xc2352a, 0xd4463a},
     {"Forest",      0x102a1c, 0x17351f, 0x17351f, 0x4f8a63, 0x2e5138, 0x1e4128, 0xdcefdd, 0x9dc0a4, 0x93dfa9, 0x2e7d4a, 0x25683c, 0x8ade9f, 0xf79184, 0xb3382a, 0x962c20},
     {"Forest Deep", 0x0e1611, 0x151f18, 0x151f18, 0x4d7a5c, 0x2b3a31, 0x1b271e, 0xd7e3d8, 0x94a998, 0x8ccfa2, 0x2c7548, 0x23603a, 0x85d398, 0xef8a80, 0xb3382a, 0x962c20},
@@ -587,15 +610,22 @@ void applyThemeColors(const ThemeDef& t) {
     kSelect = mix(t.panel, t.blue, 0.40f);
     kDanger = mix(t.panel, t.warn, 0.55f);
     kDangerHover = t.warnHi;
-    kGo = mix(t.green, t.bg, 0.35f);
-    kGoHover = t.green;
+    kGo = mix(t.blue, t.bg, 0.35f);     // (one accent: what's on is the theme's blue, as everything else)
+    kGoHover = t.blueHi;
     kPopup = mix(t.bg, t.panel, 0.7f);
     kFieldActive = mix(t.bg, t.panel, 0.35f);
     kScroll = mix(t.panel, t.muted, 0.35f);
     kScrollHover = mix(t.panel, t.muted, 0.52f);
     kScrollActive = mix(t.panel, t.muted, 0.68f);
     kRowAlt = mix(t.panel, t.text, 0.05f);
-    kOrange = 0xffa033;   // Frame Studio's mark and the selected-object outline stay orange (Blender's convention)
+    kAccent = t.link;     // the title's underline, the selected object's outline: the theme's brightest blue
+    g_lightTheme = luminance(t.bg) > 0.5f;
+    if (g_lightTheme) {     // a pale blue tint, so the dark text on it stays readable
+        kGo = mix(t.panel, t.blue, 0.30f);
+        kGoHover = mix(t.panel, t.blue, 0.42f);
+    }
+    kStrong = g_lightTheme ? t.text : 0xffffff;
+    kOnBlue = readableOn(t.blue);
 }
 
 #include "inter_regular.h"           // Inter (SIL OFL 1.1: third_party/inter/LICENSE.txt), Blender's interface font
@@ -606,11 +636,13 @@ ImFont* g_fontBold = nullptr;           // section headers, the brand
 ImFont* g_fontTitle = nullptr;          // the start screen's title
 ImFont* fontOr(ImFont* f) { return f ? f : ImGui::GetFont(); }
 
-// A primary (accent) button: the one thing a panel or screen is for. Pop with ImGui::PopStyleColor(3).
+// A primary (accent) button: the one thing a panel or screen is for, its text readable on the blue. Pop with
+// ImGui::PopStyleColor(4).
 void pushPrimary() {
     ImGui::PushStyleColor(ImGuiCol_Button, hex(kBlue));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hex(kBlueHover));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, hex(kBlueActive));
+    ImGui::PushStyleColor(ImGuiCol_Text, hex(kOnBlue));
 }
 // A button that throws something away. Pop with ImGui::PopStyleColor(3).
 void pushDanger() {
@@ -673,10 +705,11 @@ void applyTheme(float scale) {
     c[ImGuiCol_SliderGrabActive] = hex(kBlueHover);
     c[ImGuiCol_Button] = hex(kWidget);
     c[ImGuiCol_ButtonHovered] = hex(kWidgetHover);
-    c[ImGuiCol_ButtonActive] = hex(kBlue);
+    c[ImGuiCol_ButtonActive] = g_lightTheme ? hex(mix(kPanel, kBlue, 0.32f)) : hex(kBlue);
     c[ImGuiCol_Header] = hex(kSelect);
-    c[ImGuiCol_HeaderHovered] = hex(kBlue, 0.85f);       // menu items light up blue
-    c[ImGuiCol_HeaderActive] = hex(kBlue);
+    // menu items light up blue: solid on dark themes (light text reads on it), a light tint on light themes (dark text)
+    c[ImGuiCol_HeaderHovered] = g_lightTheme ? hex(mix(kPanel, kBlue, 0.22f)) : hex(kBlue, 0.85f);
+    c[ImGuiCol_HeaderActive] = g_lightTheme ? hex(mix(kPanel, kBlue, 0.32f)) : hex(kBlue);
     c[ImGuiCol_Separator] = c[ImGuiCol_SeparatorHovered] = hex(kLine);
     c[ImGuiCol_SeparatorActive] = hex(kBlue);
     c[ImGuiCol_ResizeGrip] = hex(0, 0);
@@ -697,8 +730,8 @@ void applyTheme(float scale) {
     c[ImGuiCol_TableRowBgAlt] = hex(kRowAlt);
     c[ImGuiCol_PlotHistogram] = hex(kBlue);
     c[ImGuiCol_PlotHistogramHovered] = hex(kBlueHover);
-    c[ImGuiCol_TextSelectedBg] = hex(kBlue, 0.45f);
-    c[ImGuiCol_DragDropTarget] = hex(kOrange);
+    c[ImGuiCol_TextSelectedBg] = hex(kBlue, g_lightTheme ? 0.28f : 0.45f);
+    c[ImGuiCol_DragDropTarget] = hex(kAccent);
     c[ImGuiCol_NavHighlight] = hex(kBlue);
     c[ImGuiCol_ModalWindowDimBg] = hex(0x000000, 0.55f);
 }
@@ -714,6 +747,12 @@ struct Studio {
         std::function<bool(std::vector<u8>& rgba, int& width, int& height)> capture;
     } window;
     float scale = 1.0f;
+    // The spaces between things, one set everywhere: tight (an icon or swatch and its words, the default between
+    // items), a gap (between buttons and fields on a row), a group (between groups); and a dialog's buttons' width.
+    float gapTight() const { return 4 * scale; }
+    float gap() const { return 8 * scale; }
+    float gapGroup() const { return 16 * scale; }
+    float dialogButtonW() const { return 150 * scale; }
     HslRenderer renderer;
     VkSampler viewSampler = VK_NULL_HANDLE;
     VkDescriptorSet viewTex = VK_NULL_HANDLE;
@@ -783,7 +822,7 @@ struct Studio {
     int wKind = -1, wIndex = -1;
     bool showWorld = true;
     // What the viewport shows. View only: the per-item eyes (hidden) are kept with the world layer.
-    bool showCat[kShowCats] = {true, true, true, true, true, false, false, true, true, false, true};   // (floors out of reach: never shown)
+    bool showCat[kShowCats] = {true, true, true, true, true, false, false, true, true, false, true, true};   // (floors out of reach: never shown)
     bool showMeshes = true;                 // the home's own objects
     bool isolating = false;                 // View > Show Only Selected (I)
     int isoObject = -1, isoKind = -1, isoIndex = -1, isoSplat = -1;
@@ -991,6 +1030,23 @@ struct Studio {
             ImGui::PopID();
             return picked;
         };
+        // A percentage, any whole number 0-100 (drag, or Ctrl+click and type one): returns it once you let go (-1
+        // meanwhile), so the headset gets one change, not one per pixel dragged. zero: what 0 is called.
+        auto percentSetting = [&](const char* label, const char* id, float value, const char* zero, const char* tip) -> int {
+            static std::map<std::string, int> editing;   // (a slider being dragged: its value until let go)
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(label);
+            if (tip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+            ImGui::SameLine(lw);
+            const auto it = editing.find(id);
+            int p = it != editing.end() ? it->second : static_cast<int>(std::lround(value * 100));
+            ImGui::SetNextItemWidth(240 * scale);
+            ImGui::SliderInt(id, &p, 0, 100, p == 0 ? zero : "%d%%", ImGuiSliderFlags_AlwaysClamp);
+            if (ImGui::IsItemDeactivatedAfterEdit()) { editing.erase(id); return std::clamp(p, 0, 100); }
+            if (ImGui::IsItemActive()) editing[id] = p;
+            else editing.erase(id);
+            return -1;
+        };
         ImGui::SeparatorText("This PC (Frame Studio)");
         {
             static const char* scales[] = {"50%", "75%", "100%"};
@@ -1072,7 +1128,12 @@ struct Studio {
             ImGui::Spacing();
             ImGui::TextDisabled("The environment");
             static const char* vol[] = {"Off", "25%", "50%", "75%", "100%"};
-            if (int p = choice("Volume", vol, 5, static_cast<int>(std::lround(hp.volume * 4)), "All of the environment's sound."); p >= 0) { hp.volume = p * 0.25f; changed = true; }
+            (void)vol;
+            if (int p = percentSetting("Volume", "##hsvolume", hp.volume, "Off", "All of the environment's sound."); p >= 0) {
+                hp.volume = p / 100.0f; changed = true; }
+            if (int p = percentSetting("During games", "##hsgamevolume", hp.gameVolume, "Muted",
+                                       "How loud the environment's sound is while a game in a window is playing, so you hear the game over it. Muted pauses it.");
+                p >= 0) { hp.gameVolume = p / 100.0f; changed = true; }
             static const char* an[] = {"Play", "Hold still"};
             if (int p = choice("Animations", an, 2, hp.animations ? 0 : 1, "Hold still stops the environment's moving parts; animated environments then cost less."); p >= 0) {
                 hp.animations = p == 0 ? 1 : 0; changed = true; }
@@ -1513,13 +1574,13 @@ struct Studio {
         ImGui::TextDisabled("Big homes with a vista can take a while on the first open.");
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
-        if (ImGui::Button("Keep Waiting", ImVec2(130 * scale, 0))) { loadPromptAfter = secs + 60; loadPromptOpen = false; ImGui::CloseCurrentPopup(); }
+        if (ImGui::Button("Keep Waiting", ImVec2(dialogButtonW(), 0))) { loadPromptAfter = secs + 60; loadPromptOpen = false; ImGui::CloseCurrentPopup(); }
         ImGui::SameLine();
-        if (ImGui::Button("Stop Loading", ImVec2(130 * scale, 0))) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); stopLoading(); return; }
+        if (ImGui::Button("Stop Loading", ImVec2(dialogButtonW(), 0))) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); stopLoading(); return; }
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button, hex(kDanger));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hex(kDangerHover));
-        if (ImGui::Button("Close Frame Studio", ImVec2(150 * scale, 0))) {
+        if (ImGui::Button("Close Frame Studio", ImVec2(dialogButtonW(), 0))) {
             // Now, not after the load: nothing of a home still loading can be lost, and waiting is what stalled.
             std::fprintf(stderr, "[studio] closed by the user while loading\n");
             std::fflush(stderr);
@@ -1734,17 +1795,24 @@ struct Studio {
     // What an environment is comes from its file alone: a .fenv's world layer, edits, sound, name and picture; a
     // Meta home or models opened fresh, as they ship. Nothing is kept on the side between opens. The one exception is
     // a reload of the open home (Add Vista, Add Models): its unsaved changes are carried across it.
-    struct Carry { bool any = false; std::vector<ObjectEdit> objects; std::vector<std::pair<std::string, SplatItem>> splats; std::string world, title, image;
+    struct Carry { bool any = false; std::vector<ObjectEdit> objects; std::vector<TimeKey> timeOfDay; std::vector<AppSpot> appSpots; std::vector<std::pair<std::string, SplatItem>> splats; std::string world, title, image, release;
                    SoundState sound; WorldSettings settings;
                    std::vector<ClipMesh> pastedMeshes; std::vector<HslSplatObject> pastedSplats; } carry;   // (carryPastes)
+    // Time of day (Scene tab) and app spots (World layer), saved in the environment's edits.
+    std::vector<TimeKey> timeOfDay;
+    std::vector<AppSpot> appSpots;
+    bool timePreview = false;           // the view as the headset shows it at previewMinute (Scene > Time of Day)
+    int previewMinute = 12 * 60;
     std::vector<ObjectEdit> currentObjectEdits() const {
         std::vector<ObjectEdit> v;
         for (const Object& o : objects) {
             const MeshData* md = scene && o.scene >= 0 && static_cast<size_t>(o.scene) < scene->meshes.size() ? &scene->meshes[o.scene] : nullptr;
             const bool video = md && !md->video.empty();
-            if (!o.deleted && !video && std::memcmp(o.pivot, o.pivot0, 64) == 0) continue;
+            if (!o.deleted && !video && !o.timed() && !o.grab && std::memcmp(o.pivot, o.pivot0, 64) == 0) continue;
             ObjectEdit x;
             x.index = o.scene; x.name = o.name; x.deleted = o.deleted;
+            if (o.timed()) { x.showFrom = o.showFrom; x.showTo = o.showTo; }
+            x.grab = o.grab; x.mass = o.mass; x.bounce = o.bounce;
             std::memcpy(x.pivot, o.pivot, 64);
             mul(o.pivot, o.offset, x.world);
             if (video) { x.hasVideo = true; x.video[0] = md->videoNear; x.video[1] = md->videoFar; x.video[2] = md->videoVolume; }
@@ -1756,10 +1824,12 @@ struct Studio {
         if (!scene) return;
         carry.any = true;
         carry.objects = currentObjectEdits();
+        carry.timeOfDay = timeOfDay;
+        carry.appSpots = appSpots;
         carry.splats.clear();
         for (size_t i = 0; i < splatItems.size(); ++i) carry.splats.push_back({scene->splats[i].name, splatItems[i]});
         carry.world = worldToJson(scene->world);
-        carry.title = envTitle; carry.image = envImage;
+        carry.title = envTitle; carry.image = envImage; carry.release = envRelease;
         carry.sound = sound;
         carry.settings = worldSettings;
         carryPastes();
@@ -1772,8 +1842,10 @@ struct Studio {
             if (worldFromJson(carry.world, w)) { scene->world = std::move(w); worldEdited = true; }
             prepareWorld();
             objs = carry.objects;
+            timeOfDay = carry.timeOfDay;
+            appSpots = carry.appSpots;
             restoreSplats(carry.splats);
-            envTitle = carry.title; envImage = carry.image;
+            envTitle = carry.title; envImage = carry.image; envRelease = carry.release;
             worldSettings = carry.settings;
             sound = carry.sound;
             restartSounds();
@@ -1785,13 +1857,17 @@ struct Studio {
             const bool own = !scene->fenvEdits.empty() && loadHomeEdits(scene->fenvEdits, fe);
             loadSound(own ? fe.sound : HomeSound(), own ? scene->fenvEdits : std::string());
             envTitle = own ? fe.title : std::string();
+            timeOfDay = own ? fe.timeOfDay : std::vector<TimeKey>();
+            appSpots = own ? fe.appSpots : std::vector<AppSpot>();
             envImage.clear();
             worldSettings = WorldSettings();
             FenvManifest m;
             std::vector<uint8_t> thumb;
             envMadeWith.clear();
+            envRelease.clear();
             if (openHomeIsFenv() && fenvReadManifest(homePaths[0], m, &thumb)) {
                 envMadeWith = fenvMadeWith(m);
+                envRelease = m.release;
                 worldSettings = m.settings;
                 if (envTitle.empty() && m.name != homeName) envTitle = m.name;
                 // (the name comes from the file, which may be someone else's: only a plain file name, never a path)
@@ -1810,6 +1886,8 @@ struct Studio {
                 if (o.scene == x.index && o.name == x.name) {
                     std::memcpy(o.pivot, x.pivot, 64);
                     o.deleted = x.deleted;
+                    o.showFrom = x.showFrom; o.showTo = x.showTo;
+                    o.grab = x.grab; o.mass = x.mass; o.bounce = x.bounce;
                     apply(o);
                     if (x.hasVideo && o.scene >= 0 && static_cast<size_t>(o.scene) < scene->meshes.size()) {
                         MeshData& md = scene->meshes[o.scene];
@@ -2081,11 +2159,11 @@ struct Studio {
         const float round = 9 * scale;
         dl->AddRectFilled(a, b, col(held ? kWidgetActive : hov ? kWidgetHover : kPanel), round);
         dl->AddRect(a, b, col(hov ? kBlue : kLine, hov ? 0.9f : 1.0f), round, 0, (hov ? 1.5f : 1.0f) * scale);
-        // The tile: a solid chip with the kind's initial \u2014 green for a Frame environment, blue for a Meta home, violet
-        // for models, grey when a file is gone. Fixed hues so the chip reads on any theme (light and dark alike).
+        // The tile: a solid chip with the kind's initial: Steam blue for a Frame environment (Frame Studio's own kind),
+        // greys for a Meta home and models, faint when a file is gone. Fixed so the chip reads on any theme.
         const bool missing = info.kind.find("missing") != std::string::npos;
         const bool env = info.kind.rfind("Frame environment", 0) == 0, models = info.kind.rfind("Models", 0) == 0;
-        const uint32_t tint = env ? 0x3f9a5c : models ? 0x8a63d2 : 0x3f7bd6;
+        const uint32_t tint = env ? 0x1677c9 : models ? 0x5a5a5a : 0x464646;
         const char* letter = env ? "E" : models ? "M" : "H";
         const float t = h - 16 * scale;
         const ImVec2 t0(a.x + 10 * scale, a.y + 8 * scale), t1(t0.x + t, t0.y + t);
@@ -2115,7 +2193,7 @@ struct Studio {
         dl->AddText(tf, titleSize, ImVec2(x0, y), col(kText), "Frame Studio");
         {   // the brand mark: a small orange bar under the title
             const float tw = tf->CalcTextSizeA(titleSize, FLT_MAX, 0, "Frame Studio").x;
-            dl->AddRectFilled(ImVec2(x0 + 1 * scale, y + titleSize * 1.12f), ImVec2(x0 + std::min(tw, 44 * scale), y + titleSize * 1.12f + 3 * scale), col(kOrange), 2 * scale);
+            dl->AddRectFilled(ImVec2(x0 + 1 * scale, y + titleSize * 1.12f), ImVec2(x0 + std::min(tw, 44 * scale), y + titleSize * 1.12f + 3 * scale), col(kAccent), 2 * scale);
         }
         y += titleSize * 1.12f + 14 * scale;
         dl->AddText(ImVec2(x0, y), col(kDim), "Open a Meta home (HSL, Clay or glTF), a Frame environment, or models from Blender / Unity.");
@@ -2125,11 +2203,11 @@ struct Studio {
         const ImVec2 big(w * 0.62f, bigH), side((w - big.x - 20 * scale) * 0.5f, bigH);
         pushPrimary();
         if (ImGui::Button("Open Home, Environment or Model\u2026", big)) openDialog();
-        ImGui::PopStyleColor(3);
+        ImGui::PopStyleColor(4);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ctrl+O \u00b7 or drop files on the window");
-        ImGui::SameLine(0, 10 * scale);
+        ImGui::SameLine(0, gap());
         if (ImGui::Button("Controls (F1)", side)) showControls = true;
-        ImGui::SameLine(0, 10 * scale);
+        ImGui::SameLine(0, gap());
         if (ImGui::Button("Discord", side)) platform::openPath(kDiscordUrl);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Join the Frame Studio Discord: help, bug reports, feature requests\n%s", kDiscordUrl);
         y += big.y + 30 * scale;
@@ -2653,6 +2731,8 @@ struct Studio {
         e.image = envImage;
         e.sound = sound.s;                               // the background sound rides with the edits
         e.title = envTitle;
+        e.timeOfDay = timeOfDay;
+        e.appSpots = appSpots;
         const fs::path tmpEdits = dataDir() / L"edits" / L"_fenv_edits.json";
         const bool hasEdits = !e.empty() && saveHomeEdits(narrow(tmpEdits.wstring()), e);
         if (!e.empty() && !hasEdits) {   // never report "Saved" for a file missing its edits
@@ -2667,6 +2747,7 @@ struct Studio {
         { std::lock_guard<std::mutex> l(statusMutex); saveStatus = "Saving " + narrow(fs::path(widen(out)).filename().wstring()) + "\u2026"; }
         const std::string name = shownName(), worldJson = worldToJson(scene->world), editsPath = hasEdits ? narrow(tmpEdits.wstring()) : std::string();
         const WorldSettings settings = worldSettings;
+        const std::string release = fenvReleaseClean(envRelease);
         const FenvPacking packing = fastPack ? FenvPacking::Fast : FenvPacking::Smallest;
         std::string bakeErr;
         std::vector<u8> blob;
@@ -2707,7 +2788,7 @@ struct Studio {
         std::vector<HslSplatObject> splatObjs;                         // (their splats shared, not copied: written out on the worker)
         for (size_t i = 0; i < splatItems.size() && i < scene->splats.size(); ++i) if (!splatItems[i].deleted) splatObjs.push_back(scene->splats[i]);
         if (toTrim) toTrim->splats = splatObjs;                        // (what it bakes says whether it needs splats: only kept ones count)
-        saver = std::thread([this, out, name, worldJson, editsPath, settings, thumb, packing, remember, baked, soundBytes, soundFile, blob = std::move(blob),
+        saver = std::thread([this, out, name, release, worldJson, editsPath, settings, thumb, packing, remember, baked, soundBytes, soundFile, blob = std::move(blob),
                              splatObjs = std::move(splatObjs), videoFiles = std::move(videoFiles),
                              apkPaths = std::move(apkPaths), sources = std::move(sources), sourceFiles = std::move(sourceFiles), toTrim,
                              objectEdits = std::move(objectEdits)]() mutable {
@@ -2731,6 +2812,7 @@ struct Studio {
             }
             FenvManifest m;
             m.name = name;
+            m.release = release;
             m.settings = settings;
             m.studioVersion = FRAME_VERSION;
             std::vector<FenvMember> members;
@@ -2934,6 +3016,7 @@ struct Studio {
     uint64_t tuneGen = 0;                   // loadGen of the home being measured
 
     std::string envTitle;                   // "" = the home's own name
+    std::string envRelease;                 // its own version ("1.2"), saved in the .fenv: Frame Home offers newer ones as updates
     std::string envMadeWith;                // an opened .fenv's maker (fenvMadeWith); "" for a home or models
     std::string envImage;                   // file name in the edits folder ("" = a view of it, taken when saved)
     std::string shownName() const { return envTitle.empty() ? homeName : envTitle; }
@@ -3014,6 +3097,8 @@ struct Studio {
         std::memcpy(eye.view.m, view, 64);
         std::memcpy(eye.position, &pose[12], 12);
         EyeView eyes[2] = {eye, eye};
+        const float noTint[4] = {0, 0, 0, 0};
+        renderer.setScreenTint(noTint);                // (a picture is the home as it is, whatever the preview's time)
         renderer.render(eyes, scene->animate ? animTime : animBase + animTime);
         std::vector<u8> rgba;
         const bool read = renderer.readback(0, rgba) && rgba.size() >= static_cast<size_t>(kPictureWidth) * kPictureHeight * 4;
@@ -3356,6 +3441,7 @@ struct Studio {
 
     bool objectShown(const Object& o) const {
         if (o.hidden || o.deleted) return false;
+        if (timePreview && o.timed() && !shownAtMinute(o.showFrom, o.showTo, static_cast<float>(previewMinute))) return false;
         if (isolating) return static_cast<int>(&o - objects.data()) == isoObject;
         return showMeshes;
     }
@@ -4286,6 +4372,7 @@ struct Studio {
                 case kHotspot: w.hotspots.erase(w.hotspots.begin() + i); break;
                 case kCollider: w.colliders.erase(w.colliders.begin() + i); break;
                 case kGravity: w.gravity.erase(w.gravity.begin() + i); break;
+                case kAppSpot: if (i < static_cast<int>(appSpots.size())) appSpots.erase(appSpots.begin() + i); break;
             }
         }
         if (hadNavmesh && !w.hasNavmesh()) w.walkNone = true;   // (the last navmesh piece: no navmesh)
@@ -5127,7 +5214,7 @@ struct Studio {
         if (!r.ok) {
             ImGui::TextUnformatted("No walkable floor found: nothing level with headroom over it near the start.");
             ImGui::TextDisabled("Nothing was changed. Mark the floor's objects with Surface › Floor, or add a spawn point on it.");
-            if (ImGui::Button("OK", ImVec2(120 * scale, 0))) ImGui::CloseCurrentPopup();
+            if (ImGui::Button("OK", ImVec2(dialogButtonW(), 0))) ImGui::CloseCurrentPopup();
             autoDoneAt = ImVec2((ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5f, (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5f);
             ImGui::EndPopup();
             return;
@@ -5179,10 +5266,10 @@ struct Studio {
         ImGui::PopTextWrapPos();
         ImGui::EndChild();
         ImGui::Spacing();
-        if (ImGui::Button("Done", ImVec2(120 * scale, 0))) ImGui::CloseCurrentPopup();
+        if (ImGui::Button("Done", ImVec2(dialogButtonW(), 0))) ImGui::CloseCurrentPopup();
         autoDoneAt = ImVec2((ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5f, (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5f);
         ImGui::SameLine();
-        if (ImGui::Button("Undo", ImVec2(120 * scale, 0))) { step(undo, redo); ImGui::CloseCurrentPopup(); }
+        if (ImGui::Button("Undo", ImVec2(dialogButtonW(), 0))) { step(undo, redo); ImGui::CloseCurrentPopup(); }
         autoUndoAt = ImVec2((ImGui::GetItemRectMin().x + ImGui::GetItemRectMax().x) * 0.5f, (ImGui::GetItemRectMin().y + ImGui::GetItemRectMax().y) * 0.5f);
         ImGui::EndPopup();
     }
@@ -5395,6 +5482,7 @@ struct Studio {
             case kHotspot: return static_cast<int>(w.hotspots.size());
             case kCollider: return static_cast<int>(w.colliders.size());
             case kGravity: return static_cast<int>(w.gravity.size());
+            case kAppSpot: return static_cast<int>(appSpots.size());
             default: return 0;
         }
     }
@@ -5405,6 +5493,7 @@ struct Studio {
             case kSeat: return kShowSeats;
             case kHotspot: return kShowHotspots;
             case kGravity: return kShowGravity;
+            case kAppSpot: return kShowAppSpots;
             default: {
                 const WorldCollider& c = scene->world.colliders[i];
                 if (c.role == WorldCollider::Navmesh) return kShowWalkArea;
@@ -5420,6 +5509,7 @@ struct Studio {
         if (WorldPoint* p = worldPoint(kind, i)) return &p->hidden;
         if (kind == kCollider) return &scene->world.colliders[i].hidden;
         if (kind == kGravity) return &scene->world.gravity[i].hidden;
+        if (kind == kAppSpot) return &appSpots[i].hidden;
         return nullptr;
     }
 
@@ -5448,6 +5538,10 @@ struct Studio {
             const WorldGravity& g = scene->world.gravity[i];
             return (g.name.empty() ? "gravity " + std::to_string(i + 1) : g.name) + " (" + kGravityNames[std::clamp(g.kind, 0, 2)] + ")";
         }
+        if (kind == kAppSpot) {
+            const AppSpot& a = appSpots[i];
+            return (a.name.empty() ? "App spot " + std::to_string(i + 1) : a.name) + (a.snap ? " (snap zone)" : "");
+        }
         return {};
     }
 
@@ -5467,6 +5561,7 @@ struct Studio {
             return true;
         }
         if (kind == kGravity) { std::memcpy(m, scene->world.gravity[i].world, 64); return true; }
+        if (kind == kAppSpot) { std::memcpy(m, appSpots[i].world, 64); return true; }
         return false;
     }
 
@@ -5501,7 +5596,87 @@ struct Studio {
             unscale(m, g.world, sc);
             if (g.kind == WorldGravity::Planet) g.radius = std::max(0.5f, b.radius * (sc[0] + sc[1] + sc[2]) / 3);
             else for (int k = 0; k < 3; ++k) g.half[k] = std::max(0.1f, b.half[k] * sc[k]);
+        } else if (kind == kAppSpot) {   // scaling resizes it (width, height), from its size when the drag began
+            AppSpot& a = appSpots[i];
+            const AppSpot& b = i < static_cast<int>(dragSpots.size()) ? dragSpots[i] : a;
+            float sc[3];
+            unscale(m, a.world, sc);
+            for (int k = 0; k < 2; ++k) a.size[k] = std::clamp(b.size[k] * sc[k], 0.2f, 8.0f);
+            worldEdited = dirty = true;
         }
+    }
+    std::vector<AppSpot> dragSpots;     // the app spots when a gizmo drag began (scaling resizes from these)
+    bool spotFieldPushed = false;       // the Size field's undo step is taken (once per drag of it)
+
+    // World > Add > App Spot: on the wall or surface in the middle of the view, facing out of it (on a table: lying
+    // on it, its top away from you); with nothing there, 2 m ahead facing you. A window-sized 1.6 x 0.9 m.
+    void addAppSpot(bool snapZone) {
+        if (!scene) return;
+        pushWorldUndo();
+        float pose[16];
+        cam.pose(pose);
+        const float* eye = &pose[12];
+        const float fwd[3] = {-pose[8], -pose[9], -pose[10]};
+        float X[3], Y[3], Z[3], at[3];
+        bool placed = false;
+        {
+            const float px = viewPos.x + viewSize.x * 0.5f, py = viewPos.y + viewSize.y * 0.5f;
+            float t;
+            long tri = -1;
+            const int oi = pickRay(px, py, -1, &t, &tri);
+            if (oi >= 0 && tri >= 0 && t < 30) {
+                const Object& o = objects[static_cast<size_t>(oi)];
+                const MeshData& sm = scene->meshes[o.scene];
+                const size_t t3 = static_cast<size_t>(tri);
+                if (t3 + 2 < sm.indices.size()) {
+                    float w[16], p[3][3];
+                    mul(o.pivot, o.offset, w);
+                    for (int c = 0; c < 3; ++c) point(w, &sm.positions[sm.indices[t3 + c] * 3], p[c]);
+                    const float e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]}, e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+                    float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+                    const float L = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                    if (L > 1e-9f) {
+                        for (float& c : n) c /= L;
+                        if (n[0] * fwd[0] + n[1] * fwd[1] + n[2] * fwd[2] > 0) for (float& c : n) c = -c;   // (towards the view)
+                        std::copy_n(n, 3, Z);
+                        if (std::fabs(n[1]) < 0.5f) {                   // a wall: upright on it
+                            const float up[3] = {0, 1, 0};
+                            X[0] = up[1] * Z[2] - up[2] * Z[1]; X[1] = up[2] * Z[0] - up[0] * Z[2]; X[2] = up[0] * Z[1] - up[1] * Z[0];
+                        } else {                                         // a table or floor: lying on it, its top away from you
+                            float f[3] = {fwd[0], 0, fwd[2]};
+                            const float fl = std::hypot(f[0], f[2]);
+                            if (fl < 1e-4f) { f[0] = 0; f[2] = -1; } else { f[0] /= fl; f[2] /= fl; }
+                            X[0] = f[1] * Z[2] - f[2] * Z[1]; X[1] = f[2] * Z[0] - f[0] * Z[2]; X[2] = f[0] * Z[1] - f[1] * Z[0];
+                        }
+                        const float xl = std::sqrt(X[0] * X[0] + X[1] * X[1] + X[2] * X[2]);
+                        for (float& c : X) c /= xl;
+                        Y[0] = Z[1] * X[2] - Z[2] * X[1]; Y[1] = Z[2] * X[0] - Z[0] * X[2]; Y[2] = Z[0] * X[1] - Z[1] * X[0];
+                        for (int k = 0; k < 3; ++k) at[k] = eye[k] + fwd[k] * t + Z[k] * 0.01f;
+                        placed = true;
+                    }
+                }
+            }
+        }
+        if (!placed) {   // in the air ahead, facing you
+            float f[3] = {fwd[0], 0, fwd[2]};
+            const float fl = std::hypot(f[0], f[2]);
+            if (fl < 1e-4f) { f[0] = 0; f[2] = -1; } else { f[0] /= fl; f[2] /= fl; }
+            Z[0] = -f[0]; Z[1] = 0; Z[2] = -f[2];
+            Y[0] = 0; Y[1] = 1; Y[2] = 0;
+            X[0] = Y[1] * Z[2] - Y[2] * Z[1]; X[1] = Y[2] * Z[0] - Y[0] * Z[2]; X[2] = Y[0] * Z[1] - Y[1] * Z[0];
+            for (int k = 0; k < 3; ++k) at[k] = eye[k] + f[k] * 2.0f;
+        }
+        AppSpot a;
+        a.snap = snapZone;
+        a.name = std::string(snapZone ? "Snap zone " : "App spot ") + std::to_string(appSpots.size() + 1);
+        const float m[16] = {X[0], X[1], X[2], 0, Y[0], Y[1], Y[2], 0, Z[0], Z[1], Z[2], 0, at[0], at[1], at[2], 1};
+        std::copy_n(m, 16, a.world);
+        appSpots.push_back(a);
+        wKind = kAppSpot;
+        wIndex = static_cast<int>(appSpots.size()) - 1;
+        selected = -1;
+        showWorld = true;
+        showCat[kShowAppSpots] = true;
     }
 
     // A gravity zone around the view's centre.
@@ -5615,6 +5790,10 @@ struct Studio {
             const WorldGravity& g = scene->world.gravity[i];
             const float r = g.kind == WorldGravity::Planet ? g.radius : std::max({g.half[0], g.half[1], g.half[2]});
             for (int k = 0; k < 3; ++k) { mn[k] = g.world[12 + k] - r; mx[k] = g.world[12 + k] + r; }
+        } else if (kind == kAppSpot) {
+            const AppSpot& a = appSpots[i];
+            const float r = std::max(a.size[0], a.size[1]) * 0.6f;
+            for (int k = 0; k < 3; ++k) { mn[k] = a.world[12 + k] - r; mx[k] = a.world[12 + k] + r; }
         } else return;
         frameBounds(mn, mx);
     }
@@ -5642,6 +5821,7 @@ struct Studio {
             case kHotspot: w.hotspots.erase(w.hotspots.begin() + wIndex); break;
             case kCollider: w.colliders.erase(w.colliders.begin() + wIndex); break;
             case kGravity: w.gravity.erase(w.gravity.begin() + wIndex); break;
+            case kAppSpot: appSpots.erase(appSpots.begin() + wIndex); break;
         }
         if (isolating && isoKind == wKind) {   // keep Show Only Selected on the same item (or end it with it)
             if (isoIndex == wIndex) { isolating = false; refreshVisibility(); }
@@ -5689,6 +5869,7 @@ struct Studio {
         UndoStep u = {};
         u.group = undoGroup;
         u.world = std::make_shared<HomeWorld>(scene->world);
+        u.spots = std::make_shared<std::vector<AppSpot>>(appSpots);
         undo.push_back(u);
         redo.clear();
         dirty = worldEdited = true;
@@ -5721,9 +5902,11 @@ struct Studio {
                 UndoStep back = {};
                 back.group = group;
                 back.world = std::make_shared<HomeWorld>(scene->world);
+                back.spots = std::make_shared<std::vector<AppSpot>>(appSpots);
                 to.push_back(back);
                 const int count = wKind >= 0 ? worldCount(wKind) : 0;
                 scene->world = *u.world;
+                if (u.spots) appSpots = *u.spots;
                 worldEdited = true;
                 // items came or went: the selected index may be another item now (Delete would delete that one)
                 if (wKind >= 0 && worldCount(wKind) != count) wKind = wIndex = -1;
@@ -6586,7 +6769,7 @@ struct Studio {
         }
         for (int a = 0; a < 8; ++a)
             for (int bit : {1, 2, 4})
-                if (!(a & bit) && in[a] && in[a | bit]) dl->AddLine(c[a], c[a | bit], col(kOrange, 0.9f), 1.5f * scale);
+                if (!(a & bit) && in[a] && in[a | bit]) dl->AddLine(c[a], c[a | bit], col(kAccent, 0.9f), 1.5f * scale);
     }
     // The Outliner's splat objects: a group of their own, each row its name, its splat count and its eye.
     void splatRows(const std::string& f, float h) {
@@ -6623,7 +6806,7 @@ struct Studio {
             const std::string cnt = withCommas(sp.count);
             const float cw = ImGui::CalcTextSize(cnt.c_str()).x;
             dl->PushClipRect(rp, ImVec2(rp.x + w - h - cw - 16 * scale, rp.y + h), true);
-            dl->AddText(ImVec2(ix + 12 * scale, rp.y + (h - ImGui::GetTextLineHeight()) * 0.5f), col(sp.hidden ? kDim : sel ? 0xffffff : kText),
+            dl->AddText(ImVec2(ix + 12 * scale, rp.y + (h - ImGui::GetTextLineHeight()) * 0.5f), col(sp.hidden ? kDim : sel ? kStrong : kText),
                         scene->splats[i].name.c_str());
             dl->PopClipRect();
             dl->AddText(ImVec2(rp.x + w - h - cw - 10 * scale, rp.y + (h - ImGui::GetTextLineHeight()) * 0.5f), col(kDim), cnt.c_str());
@@ -6652,7 +6835,7 @@ struct Studio {
             const float sz = ImGui::GetTextLineHeight();
             ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dp.x + sz * 0.35f, dp.y + ImGui::GetFrameHeight() * 0.5f), sz * 0.3f, col(c));
             ImGui::Dummy(ImVec2(sz * 0.7f, ImGui::GetFrameHeight()));
-            ImGui::SameLine(0, 4 * scale);
+            ImGui::SameLine(0, gapTight());
             ImGui::TextColored(hex(c), "%s", total > kSplatsMost ? "Too many to draw smoothly" : total > kSplatsSmooth ? "May need Half frame rate" : "Fine at full frame rate");
             const std::string t = withCommas(total) + " splats in all. Up to 400,000 keep the Steam Frame at its full frame rate; more may need\n"
                                   "Scene › Rendering › Frame rate: Half; over a million won't stay smooth. Delete or hide what you don't need,\nor crop the capture.";
@@ -6750,6 +6933,11 @@ struct Studio {
         }
         // Clay / glTF loops are baked on the CPU above. HSL shaders (water, flipbooks, VAT, sway) and rigs read the
         // clock the way the headset does, never wrapping: wrapping it made every shader animation jump each loop.
+        {   // Scene > Time of Day > Preview: the headset's tint at that time
+            float tint[4] = {0, 0, 0, 0};
+            if (timePreview) timeOfDayAt(timeOfDay, static_cast<float>(previewMinute), tint);
+            renderer.setScreenTint(tint);
+        }
         renderer.render(eyes, scene->animate ? animTime : animBase + animTime);
         // Smoothed cost of the 3D frame (includes waiting for the previous one on the GPU).
         renderMs = renderMs * 0.9f + 0.1f * std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - r0).count();
@@ -6976,28 +7164,28 @@ struct Studio {
                 dl->AddLine(c, ImVec2(c.x + r * 0.38f, c.y), color, t);
                 break;
             }
-            case ToolIcon::Object: {   // a small cube in Frame Studio's orange
+            case ToolIcon::Object: {   // a small cube in Frame Studio's blue
                 const float a = r * 0.5f, d = r * 0.28f;
-                const ImU32 o = col(kOrange);
+                const ImU32 o = col(kAccent);
                 dl->AddRectFilled(ImVec2(c.x - a, c.y - a + d), ImVec2(c.x + a - d, c.y + a), o, 1.5f * scale);
-                dl->AddQuadFilled(ImVec2(c.x - a, c.y - a + d), ImVec2(c.x - a + d, c.y - a), ImVec2(c.x + a, c.y - a), ImVec2(c.x + a - d, c.y - a + d), col(0xffc070));
-                dl->AddQuadFilled(ImVec2(c.x + a - d, c.y - a + d), ImVec2(c.x + a, c.y - a), ImVec2(c.x + a, c.y + a - d), ImVec2(c.x + a - d, c.y + a), col(0xc77a20));
+                dl->AddQuadFilled(ImVec2(c.x - a, c.y - a + d), ImVec2(c.x - a + d, c.y - a), ImVec2(c.x + a, c.y - a), ImVec2(c.x + a - d, c.y - a + d), col(mix(kAccent, 0xffffff, 0.45f)));
+                dl->AddQuadFilled(ImVec2(c.x + a - d, c.y - a + d), ImVec2(c.x + a, c.y - a), ImVec2(c.x + a, c.y + a - d), ImVec2(c.x + a - d, c.y + a), col(mix(kAccent, 0x000000, 0.4f)));
                 break;
             }
             case ToolIcon::Walk: {   // two footprints
                 for (int k = -1; k <= 1; k += 2) {
                     const ImVec2 f(c.x + k * r * 0.32f, c.y + k * r * 0.22f);
-                    dl->AddEllipseFilled(f, ImVec2(r * 0.22f, r * 0.4f), col(0x5fd068));
-                    dl->AddCircleFilled(ImVec2(f.x, f.y - r * 0.55f), r * 0.14f, col(0x5fd068));
+                    dl->AddEllipseFilled(f, ImVec2(r * 0.22f, r * 0.4f), col(kAccent));
+                    dl->AddCircleFilled(ImVec2(f.x, f.y - r * 0.55f), r * 0.14f, col(kAccent));
                 }
                 break;
             }
             case ToolIcon::Scene: {   // a framed landscape: the environment's picture
                 const ImVec2 a(c.x - r * 0.8f, c.y - r * 0.6f), b(c.x + r * 0.8f, c.y + r * 0.6f);
-                dl->AddRectFilled(a, b, col(0x2e4a78), 2.0f * scale);
-                dl->AddTriangleFilled(ImVec2(a.x + r * 0.1f, b.y - r * 0.1f), ImVec2(c.x - r * 0.2f, c.y - r * 0.15f), ImVec2(c.x + r * 0.35f, b.y - r * 0.1f), col(0x8fb4ff));
-                dl->AddTriangleFilled(ImVec2(c.x, b.y - r * 0.1f), ImVec2(c.x + r * 0.4f, c.y + r * 0.05f), ImVec2(b.x - r * 0.1f, b.y - r * 0.1f), col(0xc8d8ff));
-                dl->AddCircleFilled(ImVec2(c.x + r * 0.45f, c.y - r * 0.28f), r * 0.14f, col(kOrange));
+                dl->AddRectFilled(a, b, col(mix(kAccent, 0x000000, 0.55f)), 2.0f * scale);
+                dl->AddTriangleFilled(ImVec2(a.x + r * 0.1f, b.y - r * 0.1f), ImVec2(c.x - r * 0.2f, c.y - r * 0.15f), ImVec2(c.x + r * 0.35f, b.y - r * 0.1f), col(mix(kAccent, 0xffffff, 0.35f)));
+                dl->AddTriangleFilled(ImVec2(c.x, b.y - r * 0.1f), ImVec2(c.x + r * 0.4f, c.y + r * 0.05f), ImVec2(b.x - r * 0.1f, b.y - r * 0.1f), col(mix(kAccent, 0xffffff, 0.75f)));
+                dl->AddCircleFilled(ImVec2(c.x + r * 0.45f, c.y - r * 0.28f), r * 0.14f, col(0xffffff));
                 dl->AddRect(a, b, color, 2.0f * scale, 0, 1.0f);
                 break;
             }
@@ -7024,15 +7212,15 @@ struct Studio {
             }
             case ToolIcon::Physics: {   // a ball in flight: Blender's Physics tab
                 const ImVec2 ball(c.x + r * 0.3f, c.y - r * 0.3f);
-                dl->AddCircleFilled(ball, r * 0.36f, col(0x6aa8ff), 16);
+                dl->AddCircleFilled(ball, r * 0.36f, col(kAccent), 16);
                 for (int k = -1; k <= 1; ++k) {
                     const float o = k * r * 0.22f;
                     dl->AddLine(ImVec2(ball.x - r * 0.45f + o, ball.y + r * 0.45f + o), ImVec2(ball.x - r * 1.0f + o, ball.y + r * 1.0f + o), color, t);
                 }
                 break;
             }
-            case ToolIcon::MeshData: {   // a triangle of corners, Blender's mesh data green
-                const ImU32 g = col(0x5fd068);
+            case ToolIcon::MeshData: {   // a triangle of corners
+                const ImU32 g = col(kAccent);
                 const ImVec2 p0(c.x, c.y - r * 0.72f), p1(c.x - r * 0.78f, c.y + r * 0.6f), p2(c.x + r * 0.78f, c.y + r * 0.6f);
                 dl->AddTriangle(p0, p1, p2, g, t);
                 const float d = r * 0.16f;
@@ -7416,7 +7604,7 @@ struct Studio {
             if (open) collapsed.erase(3001); else collapsed.insert(3001);
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everything inside the home's files, under the names they had before Meta cooked them.\nRight-click one to save it as what it was (a texture a PNG, a mesh an OBJ), or exactly as stored.");
-        dl->AddText(ImVec2(p.x + 8 * scale, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f), col(0xc9a8ff), open ? "▾  Files" : "▸  Files");
+        dl->AddText(ImVec2(p.x + 8 * scale, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f), col(kAccent), open ? "▾  Files" : "▸  Files");
         if (!open) return;
         readFiles();
         std::lock_guard<std::mutex> l(filesMutex);
@@ -7431,7 +7619,7 @@ struct Studio {
                 ImGui::PushID(kv.first.c_str());
                 const bool group = kv.first == "Meshes" || kv.first == "Materials" || kv.first == "Collision meshes" ||
                                    kv.first == "Convex collision meshes" || kv.first == "Texture streams";
-                if (group) ImGui::PushStyleColor(ImGuiCol_Text, hex(0x9ab8e0));
+                if (group) ImGui::PushStyleColor(ImGuiCol_Text, hex(kHeading));
                 const bool o = ImGui::TreeNodeEx("##dir", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", kv.first.c_str());
                 if (group) ImGui::PopStyleColor();
                 ImGui::SameLine();
@@ -7442,7 +7630,7 @@ struct Studio {
             for (size_t i = 0; i < d.files.size(); ++i) {
                 const FileEntry& f = d.files[i];
                 ImGui::PushID(static_cast<int>(i));
-                ImGui::PushStyleColor(ImGuiCol_Text, hex(isSoundKind(f.kind) ? kOrange : 0xd8d8d8));
+                ImGui::PushStyleColor(ImGuiCol_Text, hex(isSoundKind(f.kind) ? kAccent : 0xd8d8d8));
                 ImGui::TreeNodeEx("##file", ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth, "%s", f.name.c_str());
                 ImGui::PopStyleColor();
                 const bool hov = ImGui::IsItemHovered();
@@ -7597,7 +7785,7 @@ struct Studio {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const float ix = p.x + 10 * scale + depth * indent, iy = p.y + h * 0.5f, r = h * 0.2f;
             dl->AddTriangleFilled(ImVec2(ix, iy - r), ImVec2(ix + r * 0.95f, iy + r * 0.7f), ImVec2(ix - r * 0.95f, iy + r * 0.7f),
-                                  col(o.hidden ? kDim : kOrange));
+                                  col(o.hidden ? kDim : kAccent));
             dl->PushClipRect(p, ImVec2(p.x + w - h - 6 * scale, p.y + h), true);
             dl->AddText(ImVec2(ix + 12 * scale, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
                         col(o.hidden ? kDim : sel ? 0xffffff : kText), o.label.c_str());
@@ -7683,7 +7871,7 @@ struct Studio {
             const bool open = !collapsed.count(2000);
             if (ImGui::Selectable("##worldhdr", false, ImGuiSelectableFlags_AllowOverlap, ImVec2(w, h))) { if (open) collapsed.insert(2000); else collapsed.erase(2000); }
             const std::string title = std::string(open ? "\u25be  " : "\u25b8  ") + "World" + (scene->world.origin == "meta" ? "  \u00b7 converted from Meta" : scene->world.origin == "studio" ? "  \u00b7 edited" : "");
-            hdl->AddText(ImVec2(p.x + 8 * scale, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f), col(0x8fb4ff), title.c_str());
+            hdl->AddText(ImVec2(p.x + 8 * scale, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f), col(kAccent), title.c_str());
             const std::string cnt = std::to_string(total);
             hdl->AddText(ImVec2(p.x + w - ImGui::CalcTextSize(cnt.c_str()).x - 10 * scale, p.y + (h - ImGui::GetTextLineHeight()) * 0.5f), col(kDim), cnt.c_str());
             if (open) {
@@ -7759,7 +7947,7 @@ struct Studio {
                         }
                         const float ty2 = rp.y + (h - ImGui::GetTextLineHeight()) * 0.5f;
                         const bool shown = showCat[kShowWalkArea];
-                        hdl->AddText(ImVec2(rp.x + 40 * scale, ty2), col(none ? kDim : sel ? 0xffffff : shown ? kText : kDim),
+                        hdl->AddText(ImVec2(rp.x + 40 * scale, ty2), col(none ? kDim : sel ? kStrong : shown ? kText : kDim),
                                      none ? "None (deleted)" : scene->world.hasHomeCollision() || (scene->world.useHomeCollision && !metaNavmeshMeshes(*scene).empty())
                                                                    ? "Navmesh (Meta's)" : "Navmesh (worked out from the home)");
                         char area[48];
@@ -8078,7 +8266,7 @@ struct Studio {
         else if (look == Look::Danger) pushDanger();
         const std::string label = icon >= 0 ? std::string("     ") + text : std::string(text);
         const bool hit = ImGui::Button(label.c_str(), ImVec2(rowWidth, 0));
-        if (look != Look::Plain) ImGui::PopStyleColor(3);
+        if (look != Look::Plain) ImGui::PopStyleColor(look == Look::Danger ? 3 : 4);
         if (icon >= 0) {   // its icon just before its name
             const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
             const float full = ImGui::CalcTextSize(label.c_str(), nullptr, true).x, pad = ImGui::CalcTextSize("     ").x;
@@ -8112,7 +8300,7 @@ struct Studio {
             if (k && !on && k - 1 != chosen) dl->AddLine(ImVec2(a.x, a.y + 3 * scale), ImVec2(a.x, b.y - 3 * scale), col(kPanelBox, alpha), 1.0f);
             const ImVec2 ts = ImGui::CalcTextSize(names[k]);
             dl->PushClipRect(ImVec2(a.x + 2 * scale, a.y), ImVec2(b.x - 2 * scale, b.y), true);
-            dl->AddText(ImVec2(std::max(a.x + 3 * scale, (a.x + b.x - ts.x) * 0.5f), (a.y + b.y - ts.y) * 0.5f), col(on ? 0xffffff : kText, alpha), names[k]);
+            dl->AddText(ImVec2(std::max(a.x + 3 * scale, (a.x + b.x - ts.x) * 0.5f), (a.y + b.y - ts.y) * 0.5f), col(on ? kOnBlue : kText, alpha), names[k]);
             dl->PopClipRect();
             markSearchHit(names[k]);
             if (tips) tip(tips[k]);
@@ -8255,7 +8443,7 @@ struct Studio {
         int n = 0;
         drawToolIcon(ImGui::GetWindowDrawList(), tabDefs(n)[static_cast<int>(inspectorTab)].icon, ImVec2(p.x + s * 0.5f, p.y + s * 0.5f), s * 0.85f, col(kDim));
         ImGui::Dummy(ImVec2(s, s));
-        ImGui::SameLine(0, 5 * scale);
+        ImGui::SameLine(0, gapTight());
         ImGui::TextDisabled("%s", path.c_str());
         ImGui::Dummy(ImVec2(0, 1 * scale));
     }
@@ -8320,8 +8508,8 @@ struct Studio {
         WorldPoint* pt = worldPoint(wKind, wIndex);
         if (section("OBJECT")) {
             char nm[128];
-            if (pt || wKind == kGravity) {
-                std::string& name = pt ? pt->name : scene->world.gravity[wIndex].name;
+            if (pt || wKind == kGravity || wKind == kAppSpot) {
+                std::string& name = pt ? pt->name : wKind == kAppSpot ? appSpots[wIndex].name : scene->world.gravity[wIndex].name;
                 std::snprintf(nm, sizeof nm, "%s", name.c_str());
                 fieldLabel("Name");
                 if (ImGui::InputTextWithHint("##wname", worldName(wKind, wIndex).c_str(), nm, sizeof nm)) { name = nm; e.changed = true; }
@@ -8363,6 +8551,28 @@ struct Studio {
             buttonRow(2);
             isolate = rowButton(isolating ? "Show All (I)" : "Only This (I)", "Show only what's selected, or everything again");
             remove = rowButton("Delete", nullptr, true, Look::Danger);
+        }
+        if (wKind == kAppSpot && section("APP SPOT")) {
+            AppSpot& a = appSpots[wIndex];
+            if (fieldCheck("Snap zone", &a.snap, "A window let go of on it takes exactly its size, place and angle. Off: a window let go "
+                                                 "of on it lies flat on the surface there and keeps its own size")) { worldEdited = dirty = true; updateTitle(); }
+            fieldLabel("Size");
+            float sz[2] = {a.size[0], a.size[1]};
+            if (ImGui::DragFloat2("##spotsize", sz, 0.01f, 0.2f, 8.0f, "%.2f m", ImGuiSliderFlags_AlwaysClamp)) {
+                if (ImGui::IsItemActivated() || !spotFieldPushed) { pushWorldUndo(); spotFieldPushed = true; }
+                a.size[0] = sz[0]; a.size[1] = sz[1];
+                worldEdited = dirty = true;
+            }
+            if (ImGui::IsItemDeactivated()) spotFieldPushed = false;
+            tip("Width and height. A 16:9 window: 1.6 × 0.9 m");
+            fieldLabel("Shape");
+            buttonRow(3);
+            auto aspect = [&](float w, float h) { pushWorldUndo(); a.size[1] = std::clamp(a.size[0] * h / w, 0.2f, 8.0f); worldEdited = dirty = true; };
+            if (rowButton("16:9", "Widescreen: videos, games")) aspect(16, 9);
+            if (rowButton("4:3", "A browser or document")) aspect(4, 3);
+            if (rowButton("Square")) aspect(1, 1);
+            hint(a.snap ? "A window let go of here snaps to it." : "A window let go of here lies flat on it.",
+                 "Move it with the gizmo (G), turn it (R), and resize it (S) or with Size. The short line shows its top.");
         }
         if (section("TRANSFORM")) {
             ImGui::BeginDisabled(drawing());
@@ -8483,6 +8693,20 @@ struct Studio {
             if (done) transformDone(static_cast<size_t>(selected));
         }
         if (o.scene >= 0 && static_cast<size_t>(o.scene) < scene->meshes.size() && !scene->meshes[o.scene].video.empty()) videoPanel(o);
+        if (section("TIME OF DAY", false)) {
+            bool timed = o.timed();
+            if (fieldCheck("Only at some hours", &timed, "Shown on the headset only between these times (by its clock): a night sky, lamps, the sun")) {
+                if (timed) { o.showFrom = 20 * 60; o.showTo = 6 * 60; } else o.showFrom = o.showTo = -1;
+                dirty = true; updateTitle(); apply(o);
+            }
+            if (o.timed()) {
+                fieldLabel("From");
+                if (timeSlider("##from", &o.showFrom)) { if (o.showFrom == o.showTo) o.showTo = (o.showTo + 15) % 1440; dirty = true; updateTitle(); apply(o); }
+                fieldLabel("Until");
+                if (timeSlider("##to", &o.showTo)) { if (o.showFrom == o.showTo) o.showFrom = (o.showFrom + 1425) % 1440; dirty = true; updateTitle(); apply(o); }
+                if (!timePreview) hint("Scene > Time of Day > Preview shows it here at any time.");
+            }
+        }
         if (reset) { pushUndo(selected); std::memcpy(o.pivot, o.pivot0, 64); apply(o); transformDone(static_cast<size_t>(selected)); }
         if (duplicate) duplicateSelection();
         if (isolate) toggleIsolate();
@@ -8500,7 +8724,24 @@ struct Studio {
     }
     void objectPhysics() {
         Object& o = objects[selected];
-        if (!section("COLLISION")) return;
+        if (section("COLLISION")) collisionPanel(o);
+        if (section("GRAB")) grabPanel(o);
+    }
+    // Physics > Grab: whether people in the headset can pick it up. Only ever what the creator turns on here.
+    void grabPanel(Object& o) {
+        if (fieldCheck("Grab-able", &o.grab, "In the headset: hold grip on it to pick it up, let go to throw it; it falls and bounces off "
+                                             "the home's surfaces. Off for everything until you turn it on")) { dirty = true; updateTitle(); }
+        if (!o.grab) return;
+        fieldLabel("Weight");
+        if (ImGui::DragFloat("##mass", &o.mass, 0.05f, 0.05f, 50.0f, "%.2f kg", ImGuiSliderFlags_AlwaysClamp)) { dirty = true; updateTitle(); }
+        tip("Heavier things are thrown less far");
+        fieldLabel("Bounce");
+        float pct = o.bounce * 100;
+        if (ImGui::SliderFloat("##bounce", &pct, 0, 95, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) { o.bounce = pct / 100; dirty = true; updateTitle(); }
+        tip("0%: lands dead; higher bounces back up more");
+        if (surfaceMode(o) != kSurfNone) hint("Its collision stays where it starts: Walk through suits most things you pick up.");
+    }
+    void collisionPanel(Object& o) {
         const int mode = surfaceMode(o);
         ImVec2 at[kSurfModes];
         const int pick = segmented("##surf", kSurfNames, kSurfModes, mode, kSurfHelp, at);
@@ -8515,12 +8756,12 @@ struct Studio {
                 const float sz = ImGui::GetTextLineHeight(), y = p.y + (ImGui::GetFrameHeight() - sz) * 0.5f;
                 ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, y + sz * 0.2f), ImVec2(p.x + sz * 0.6f, y + sz * 0.8f), col(c), 2 * scale);
                 ImGui::Dummy(ImVec2(sz * 0.6f, ImGui::GetFrameHeight()));
-                ImGui::SameLine(0, 4 * scale);
+                ImGui::SameLine(0, gapTight());
             };
             fieldLabel("Area");
             swatch(kFloorTint); ImGui::Text("%.1f m² floor", fa);
             tip("Flat enough to walk on");
-            ImGui::SameLine(0, 10 * scale);
+            ImGui::SameLine(0, gap());
             swatch(kWallTint); ImGui::Text("%.1f m² wall", wa);
             tip("Too steep to walk up: it stops you");
         }
@@ -8711,8 +8952,62 @@ struct Studio {
         if (section("ENVIRONMENT")) environmentPanel();
         if (section("CONTENTS", false)) contentsPanel();
         if (section("SOUND")) soundPanel();
+        if (section("TIME OF DAY", false)) timeOfDayPanel();
         if (section("RENDERING", false)) renderingPanel();
         if (section("WHAT NOBODY CAN SEE", false)) trimPanel();
+    }
+    // A time of day, in 15 minute steps, shown as "7:30 PM". True when changed.
+    bool timeSlider(const char* id, int* minute) {
+        int q = std::clamp(*minute, 0, 1439) / 15;
+        const std::string shown = sched::clock12(q * 15);
+        const bool changed = ImGui::SliderInt(id, &q, 0, 95, shown.c_str(), ImGuiSliderFlags_AlwaysClamp);
+        if (changed) *minute = q * 15;
+        return changed;
+    }
+    // Scene > Time of Day: the view tinted by the headset's clock, blended between the times added here.
+    void timeOfDayPanel() {
+        hint("The headset tints the view by its clock, blending between these times. Objects can also show only at some hours (Object tab).");
+        if (fieldCheck("Preview", &timePreview, "Show the view here as it looks at the time below")) refreshVisibility();
+        if (timePreview) {
+            fieldLabel("Time");
+            if (timeSlider("##todprev", &previewMinute)) refreshVisibility();
+        }
+        int removeAt = -1;
+        for (size_t i = 0; i < timeOfDay.size(); ++i) {
+            TimeKey& k = timeOfDay[i];
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::Separator();
+            fieldLabel("At");
+            if (timeSlider("##at", &k.minute)) dirty = true;
+            fieldLabel("Colour");
+            if (ImGui::ColorEdit3("##tint", k.tint, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_Float)) dirty = true;
+            tip("The colour laid over the view: dark blue for night, orange for a sunset");
+            fieldLabel("Amount");
+            float pct = k.amount * 100;
+            if (ImGui::SliderFloat("##amt", &pct, 0, 95, "%.0f%%")) { k.amount = pct / 100; dirty = true; }
+            tip("How much of the colour: 0% leaves the view as it is");
+            fieldLabel("");
+            buttonRow(1);
+            if (rowButton("Remove")) removeAt = static_cast<int>(i);
+            ImGui::PopID();
+        }
+        if (removeAt >= 0) { timeOfDay.erase(timeOfDay.begin() + removeAt); dirty = true; }
+        if (!timeOfDay.empty()) ImGui::Separator();
+        buttonRow(2);
+        if (rowButton("Add a Time", "A point in the day: its colour and amount")) {
+            TimeKey k;
+            k.minute = timeOfDay.empty() ? 20 * 60 : (timeOfDay.back().minute + 180) % 1440;
+            k.amount = 0.4f;
+            timeOfDay.push_back(k);
+            dirty = true;
+        }
+        if (rowButton("Day and Night", "Clear by day, a warm sunset, a dark blue night (replaces what's here)")) {
+            auto key = [](int m, float r, float g, float b, float a) { TimeKey k; k.minute = m; k.tint[0] = r; k.tint[1] = g; k.tint[2] = b; k.amount = a; return k; };
+            timeOfDay = {key(7 * 60, 1.0f, 0.85f, 0.7f, 0), key(17 * 60, 1.0f, 0.85f, 0.7f, 0), key(18 * 60 + 30, 1.0f, 0.45f, 0.15f, 0.25f),
+                         key(20 * 60 + 30, 0.02f, 0.05f, 0.18f, 0.55f), key(5 * 60, 0.02f, 0.05f, 0.18f, 0.55f), key(6 * 60, 1.0f, 0.55f, 0.3f, 0.2f)};
+            dirty = true;
+        }
+        updateTitle();
     }
     void environmentPanel() {
         fieldLabel("Name");
@@ -8721,6 +9016,14 @@ struct Studio {
             std::snprintf(nb, sizeof nb, "%s", envTitle.c_str());
             if (ImGui::InputTextWithHint("##envname", homeName.c_str(), nb, sizeof nb)) { envTitle = nb; dirty = true; updateTitle(); }
             tip("What it's called on the headset (Environments panel) and in a saved .fenv");
+        }
+        fieldLabel("Version");
+        {
+            char vb[40];
+            std::snprintf(vb, sizeof vb, "%s", envRelease.c_str());
+            if (ImGui::InputTextWithHint("##envrelease", "1.0", vb, sizeof vb)) { envRelease = vb; dirty = true; }
+            tip("This environment's own version, shown on the headset. Share a newer one under the same file name with a higher "
+                "version (1.1, 2.0) and Frame Home offers it as an update to everyone who has the old one");
         }
         fieldLabel("Picture");
         {
@@ -8912,13 +9215,13 @@ struct Studio {
 #endif
     }
     bool pcInstalled() const { std::error_code ec; return fs::exists(pcRoot() / L"frame-switcher.vrmanifest", ec); }
-    void pcInstall(bool uninstall) {
+    void pcInstall(bool uninstall, bool keepEnvs = true) {
         if (pcBusy) return;
         if (pcJob.joinable()) pcJob.join();
         pcBusy = true;
         { std::lock_guard<std::mutex> l(statusMutex); pcStatus = uninstall ? "Giving SteamVR its own environment back\u2026" : "Installing\u2026"; }
-        pcJob = std::thread([this, uninstall] {
-            const std::string cmd = "sh \"" + narrow((pcPayload() / L"install.sh").wstring()) + "\"" + (uninstall ? " uninstall" : "");
+        pcJob = std::thread([this, uninstall, keepEnvs] {
+            const std::string cmd = "sh \"" + narrow((pcPayload() / L"install.sh").wstring()) + "\"" + (uninstall ? (keepEnvs ? " uninstall keep" : " uninstall all") : "");
             std::string out;
             const int rc = platform::run(cmd, pcPayload(), out);
             std::string msg = lastLine(out);   // the installer's verdict: its last "frame-install:" line
@@ -8935,7 +9238,9 @@ struct Studio {
                                    "Steam menu's Environments panel. SteamVR's own settings are put back exactly when you remove it.";
         if (rowButton(pcBusy ? "Working…###pcinst" : installed ? "Update###pcinst" : "Install###pcinst", kWhat, !pcBusy, installed ? Look::Plain : Look::Primary))
             pcInstall(false);
-        if (installed && rowButton("Remove", "Give SteamVR its own environment back", !pcBusy, Look::Danger)) pcInstall(true);
+        if (installed && rowButton("Remove", "Removes Frame Home and everything it made from this computer and gives SteamVR its own\n"
+                                   "environment back. Asks whether to keep the environments installed for it.", !pcBusy, Look::Danger))
+            if (const std::optional<bool> keep = askKeepEnvironments("this computer's SteamVR")) pcInstall(true, *keep);
         std::string st;
         { std::lock_guard<std::mutex> l(statusMutex); st = pcStatus; }
         if (!st.empty()) hint(st.c_str());
@@ -8974,9 +9279,9 @@ struct Studio {
             const u32 a = md.indices[t * 3], b = md.indices[t * 3 + 1], c = md.indices[t * 3 + 2];
             if (a >= nv || b >= nv || c >= nv) continue;
             if (clip[a * 4 + 3] < kNear || clip[b * 4 + 3] < kNear || clip[c * 4 + 3] < kNear) continue;
-            dl->AddTriangleFilled(screen(&clip[a * 4]), screen(&clip[b * 4]), screen(&clip[c * 4]), col(kOrange, 0.10f * strength));
+            dl->AddTriangleFilled(screen(&clip[a * 4]), screen(&clip[b * 4]), screen(&clip[c * 4]), col(kAccent, 0.10f * strength));
         }
-        const ImU32 wire = col(kOrange, 0.85f * strength);
+        const ImU32 wire = col(kAccent, 0.85f * strength);
         const float thick = 1.0f * scale;
         for (size_t t = 0; t < tris; t += step) {
             const u32 idx[3] = {md.indices[t * 3], md.indices[t * 3 + 1], md.indices[t * 3 + 2]};
@@ -9357,7 +9662,7 @@ struct Studio {
             for (size_t k = 0; k < shown; ++k) {
                 dl->AddRectFilled(ImVec2(x, y + lh * 0.15f), ImVec2(x + sw, y + lh * 0.85f), col(cols[k]), 2 * scale);
                 x += sw + gap * 0.6f;
-                dl->AddText(ImVec2(x, y), col(0xc8c8c8), items[k]);
+                dl->AddText(ImVec2(x, y), col(kText), items[k]);
                 x += ImGui::CalcTextSize(items[k]).x + gap * 1.4f;
             }
         }
@@ -9379,7 +9684,7 @@ struct Studio {
             for (int k = 0; k < 2; ++k) {
                 dl->AddRectFilled(ImVec2(x, y + lh * 0.15f), ImVec2(x + sw, y + lh * 0.85f), col(k ? kWallTint : kFloorTint), 2 * scale);
                 x += sw + gap * 0.6f;
-                dl->AddText(ImVec2(x, y), col(0xc8c8c8), k ? wt : ft);
+                dl->AddText(ImVec2(x, y), col(kText), k ? wt : ft);
                 x += (k ? ww : wf) + gap * 1.4f;
             }
         }
@@ -9438,6 +9743,44 @@ struct Studio {
                 const float r = (sel ? 6.0f : 4.5f) * scale;
                 dl->AddQuadFilled(ImVec2(sp.x, sp.y - r), ImVec2(sp.x + r, sp.y), ImVec2(sp.x, sp.y + r), ImVec2(sp.x - r, sp.y), color);
                 dl->AddText(ImVec2(sp.x + 8 * scale, sp.y - 8 * scale), color, (g.name.empty() ? std::string(kGravityNames[std::clamp(g.kind, 0, 2)]) : g.name).c_str());
+            }
+        }
+        // App spots: the window's rectangle on its surface, a see-through dark grey with a grey edge (as the headset shows
+        // them); a snap zone with a second, inner edge.
+        for (size_t i = 0; i < appSpots.size(); ++i) {
+            if (!worldShown(kAppSpot, static_cast<int>(i))) continue;
+            const AppSpot& a = appSpots[i];
+            const bool sel = wKind == kAppSpot && wIndex == static_cast<int>(i);
+            const ImU32 color = col(sel ? 0xffffff : kShowColors[kShowAppSpots], sel ? 1.0f : 0.8f);
+            const float t = sel ? th * 2 : th;
+            auto corner = [&](float u, float v, float* out) {
+                for (int k = 0; k < 3; ++k) out[k] = a.world[12 + k] + a.world[k] * u + a.world[4 + k] * v;
+            };
+            const float hw = a.size[0] * 0.5f, hh = a.size[1] * 0.5f;
+            float c[4][3];
+            corner(-hw, -hh, c[0]); corner(hw, -hh, c[1]); corner(hw, hh, c[2]); corner(-hw, hh, c[3]);
+            ImVec2 sp[4];
+            bool all = true;
+            for (int k = 0; k < 4; ++k) all &= project(c[k], sp[k]);
+            if (all) dl->AddQuadFilled(sp[0], sp[1], sp[2], sp[3], col(0x26262a, sel ? 0.55f : 0.45f));
+            for (int k = 0; k < 4; ++k) line(c[k], c[(k + 1) % 4], color, t);
+            if (a.snap) {
+                const float in = std::min(hw, hh) * 0.12f;
+                float d[4][3];
+                corner(-hw + in, -hh + in, d[0]); corner(hw - in, -hh + in, d[1]); corner(hw - in, hh - in, d[2]); corner(-hw + in, hh - in, d[3]);
+                for (int k = 0; k < 4; ++k) line(d[k], d[(k + 1) % 4], color, th);
+            }
+            {   // which way is up on it: a short tick from the top edge's middle
+                float top[3], tip[3];
+                corner(0, hh, top);
+                corner(0, hh + std::min(hw, hh) * 0.15f, tip);
+                line(top, tip, color, t);
+            }
+            ImVec2 lp;
+            if (project(&a.world[12], lp)) {
+                const std::string n = a.name.empty() ? "App spot" : a.name;
+                const ImVec2 ts = ImGui::CalcTextSize(n.c_str());
+                dl->AddText(ImVec2(lp.x - ts.x * 0.5f, lp.y - ts.y * 0.5f), color, n.c_str());
             }
         }
         dl->PopClipRect();
@@ -9505,6 +9848,18 @@ struct Studio {
                 }
             }
             if (ok && t < bestT) { bestT = t; vk = kCollider; vi = static_cast<int>(i); }
+        }
+        for (size_t i = 0; i < appSpots.size(); ++i) {   // app spots: a ray onto the rectangle
+            if (!worldShown(kAppSpot, static_cast<int>(i))) continue;
+            const AppSpot& a = appSpots[i];
+            const float* n = &a.world[8];
+            const float dn = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+            if (std::fabs(dn) < 1e-6f) continue;
+            const float t = ((a.world[12] - o[0]) * n[0] + (a.world[13] - o[1]) * n[1] + (a.world[14] - o[2]) * n[2]) / dn;
+            if (t <= 0 || t >= bestT) continue;
+            const float hit[3] = {o[0] + d[0] * t - a.world[12], o[1] + d[1] * t - a.world[13], o[2] + d[2] * t - a.world[14]};
+            const float u = hit[0] * a.world[0] + hit[1] * a.world[1] + hit[2] * a.world[2], v = hit[0] * a.world[4] + hit[1] * a.world[5] + hit[2] * a.world[6];
+            if (std::fabs(u) <= a.size[0] * 0.5f && std::fabs(v) <= a.size[1] * 0.5f) { bestT = t; vk = kAppSpot; vi = static_cast<int>(i); }
         }
         // markers: the nearest on screen within reach, unless a shape is well in front of it
         float bestPx = 20 * scale, depth = 0;
@@ -9644,7 +9999,7 @@ struct Studio {
             gizmoShown = true;
             const bool changed = ImGuizmo::Manipulate(view, proj, op, localSpace ? ImGuizmo::LOCAL : ImGuizmo::WORLD, worldM, nullptr, snap ? snapValues : nullptr);
             const bool using_ = ImGuizmo::IsUsing();
-            if (using_ && !gizmoWasUsing) { pushWorldUndo(); dragBase = scene->world; }   // one undo step per drag, taken before it moves
+            if (using_ && !gizmoWasUsing) { pushWorldUndo(); dragBase = scene->world; dragSpots = appSpots; }   // one undo step per drag, taken before it moves
             if (changed && finiteMatrix(worldM)) {
                 setWorldMatrix(wKind, wIndex, worldM);
                 moveAlsoSelected(wasM, worldM);   // (the others selected with it move as it does)
@@ -10011,7 +10366,7 @@ struct Studio {
                 }
             }
             if (drawWhat == DrawWhat::Floor && !scene->world.walkPaint.empty()) {
-                ImGui::SameLine(0, 10 * scale);
+                ImGui::SameLine(0, gap());
                 if (ImGui::Button("Clear Painted Floor")) clearPaint();
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Take back everything painted or erased with the brush (Ctrl+Z undoes it)");
             }
@@ -10035,7 +10390,7 @@ struct Studio {
                 ImGui::SetCursorScreenPos(ImVec2(p.x + ts.x + 12 * scale, p.y));
                 pushPrimary();
                 if (ImGui::Button("Add Vista\u2026", ImVec2(bw, 0))) addVistaDialog();
-                ImGui::PopStyleColor(3);
+                ImGui::PopStyleColor(4);
             }
             // Textures still streaming in (decoded in the background as their objects come into view).
             if (const size_t n = renderer.texturesPending()) {
@@ -10217,13 +10572,6 @@ struct Studio {
         const bool bar = ImGui::BeginMainMenuBar();
         ImGui::PopStyleVar(2);
         if (!bar) return;
-        {   // the mark: Frame Studio's orange ring, where Blender has its logo
-            const float x = ImGui::GetCursorScreenPos().x + 2 * scale, r = 6 * scale;
-            const float cy = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() * 0.5f;
-            ImGui::GetWindowDrawList()->AddCircle(ImVec2(x + r, cy), r, col(kOrange), 20, 2.2f * scale);
-            ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(x + r, cy), r * 0.38f, col(kOrange));
-            ImGui::Dummy(ImVec2(r * 2 + 8 * scale, 0));
-        }
         fileMenu();
         editMenu();
         if (ImGui::BeginMenu("Headset")) { headsetMenu(); ImGui::EndMenu(); }
@@ -10241,7 +10589,7 @@ struct Studio {
             ImGui::EndMenu();
         }
         // The workspace tabs: the active one raised like Blender's
-        ImGui::Dummy(ImVec2(14 * scale, 0));
+        ImGui::Dummy(ImVec2(gapGroup(), 0));
         for (int w = 0; w < kWorkspaces; ++w) {
             const bool on = w == workspace;
             const ImVec2 ts = ImGui::CalcTextSize(kWorkspaceName[w]);
@@ -10256,16 +10604,16 @@ struct Studio {
             const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
             if (on || hot) dl->AddRectFilled(a, b, col(on ? kPanel : kHeader), 4 * scale);
             if (on) dl->AddRectFilled(ImVec2(a.x + 5 * scale, b.y - 2.5f * scale), ImVec2(b.x - 5 * scale, b.y), col(kBlue), 1);   // the one open
-            dl->AddText(ImVec2(a.x + (bw - ts.x) * 0.5f, a.y + (bh - ts.y) * 0.5f), col(on ? 0xffffff : kDim), kWorkspaceName[w]);
+            dl->AddText(ImVec2(a.x + (bw - ts.x) * 0.5f, a.y + (bh - ts.y) * 0.5f), col(on ? kStrong : kDim), kWorkspaceName[w]);
             ImGui::SameLine(0, 2 * scale);
         }
         const updater::State us = updates.state();
         if (us == updater::State::Available || us == updater::State::Installing || us == updater::State::Ready) {
-            ImGui::Dummy(ImVec2(10 * scale, 0));
+            ImGui::Dummy(ImVec2(gap(), 0));
             ImGui::SameLine(0, 0);
-            ImGui::PushStyleColor(ImGuiCol_Button, hex(kOrange));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hex(kOrange));
-            ImGui::PushStyleColor(ImGuiCol_Text, hex(0xffffff));
+            ImGui::PushStyleColor(ImGuiCol_Button, hex(kBlue));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hex(kBlueHover));
+            ImGui::PushStyleColor(ImGuiCol_Text, hex(kOnBlue));
             const char* label = us == updater::State::Ready ? "Restart to Update###upd" : us == updater::State::Installing ? "Updating…###upd" : "Update Available###upd";
             if (ImGui::SmallButton(label)) showUpdate = true;
             ImGui::PopStyleColor(3);
@@ -10494,6 +10842,13 @@ struct Studio {
             if (ImGui::MenuItem("Walk on Any Surface")) addGravity(WorldGravity::Surface);
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("App Spot", on)) {
+            if (ImGui::MenuItem("Spot")) addAppSpot(false);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A place on a wall or table for app windows: one let go of there\nlies flat on it, keeping its own size");
+            if (ImGui::MenuItem("Snap Zone")) addAppSpot(true);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A window let go of there takes exactly its size, place and angle");
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         if (ImGui::MenuItem("Models (.glb .gltf .fbx .obj .stl .ply)\u2026", nullptr, false, on && !uploading)) importModelDialog();
         if (ImGui::MenuItem("Gaussian Splats (.ply .splat .spz)\u2026", nullptr, false, on && !uploading)) importModelDialog(true);
@@ -10600,10 +10955,10 @@ struct Studio {
             ImGui::EndPopup();
         }
         {   // a divider: the overlay toggle is one thing, the shading modes another
-            ImGui::SameLine(0, 7 * scale);
+            ImGui::SameLine(0, gap());
             const ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y + 4 * scale), ImVec2(p.x, p.y + fh - 4 * scale), col(kLine));
-            ImGui::SameLine(0, 7 * scale);
+            ImGui::SameLine(0, gap());
         }
         // Blender's shading spheres: wire, solid, material
         auto sphere = [&](ImDrawList* d, ImVec2 c, float r, int kind) {
@@ -10755,7 +11110,7 @@ struct Studio {
         if (ImGui::BeginMenu("Add")) { addMenuItems(); ImGui::EndMenu(); }
         if (ImGui::BeginMenu("Object")) { objectMenuItems(); ImGui::EndMenu(); }
         {   // transform orientation, centred-ish as Blender's
-            ImGui::SameLine(0, 18 * scale);
+            ImGui::SameLine(0, gapGroup());
             if (headerDropdown("##orient", localSpace ? "Local" : "Global", ImGui::CalcTextSize("Global").x + 30 * scale)) {
                 if (ImGui::Selectable("Global", !localSpace)) localSpace = false;
                 if (ImGui::Selectable("Local", localSpace)) localSpace = true;
@@ -10783,7 +11138,7 @@ struct Studio {
     // Properties' header: the open tab's name and, as Blender's, a search field (panels and settings by name).
     void propertiesHeader() {
         ImGui::TextDisabled("%s", tabName(inspectorTab));
-        ImGui::SameLine(0, 10 * scale);
+        ImGui::SameLine(0, gap());
         ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x - (searching() ? ImGui::GetFrameHeight() + 8 * scale : 4 * scale), 40 * scale, 240 * scale));
         ImGui::PushStyleColor(ImGuiCol_FrameBg, hex(kBar));
         ImGui::InputTextWithHint("##propsearch", "⌕  Search", propSearch, sizeof propSearch);
@@ -10832,7 +11187,7 @@ struct Studio {
         ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8 * scale, ImGui::GetWindowContentRegionMax().x - tw));
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("%s", now);
-        ImGui::SameLine(0, 6 * scale);
+        ImGui::SameLine(0, gapTight());
         ImGui::BeginDisabled(!playing);
         if (ImGui::Button("##sound", ImVec2(fh * 1.2f, fh))) g_audioMuted.store(!muted);
         {
@@ -10892,7 +11247,7 @@ struct Studio {
         const ImVec2 ts = ImGui::CalcTextSize(now);
         const ImVec2 ba(px - ts.x * 0.5f - 6 * scale, a.y + 2 * scale), bb(px + ts.x * 0.5f + 6 * scale, a.y + rulerH - 2 * scale);
         dl->AddRectFilled(ba, bb, col(kBlue), 4 * scale);
-        dl->AddText(ImVec2(px - ts.x * 0.5f, a.y + (rulerH - ts.y) * 0.5f), col(0xffffff), now);
+        dl->AddText(ImVec2(px - ts.x * 0.5f, a.y + (rulerH - ts.y) * 0.5f), col(kOnBlue), now);
     }
 
     // ── The 3D Viewport's overlays: the toolbar (T), the navigation buttons, the view's name, the sidebar (N) ──
@@ -10975,7 +11330,7 @@ struct Studio {
         const ImVec2 ts = ImGui::CalcTextSize(what.c_str());
         const ImVec2 a(viewPos.x + (showToolbar ? 52 * scale : 10 * scale), viewPos.y + 8 * scale);
         dl->AddRectFilled(a, ImVec2(a.x + ts.x + 20 * scale, a.y + ts.y + 8 * scale), col(kToolBg, 0.82f), (ts.y + 8 * scale) * 0.5f);
-        dl->AddCircleFilled(ImVec2(a.x + 9 * scale, a.y + (ts.y + 8 * scale) * 0.5f), 2.5f * scale, col(kOrange));
+        dl->AddCircleFilled(ImVec2(a.x + 9 * scale, a.y + (ts.y + 8 * scale) * 0.5f), 2.5f * scale, col(kAccent));
         dl->AddText(ImVec2(a.x + 15 * scale, a.y + 4 * scale), col(kText), what.c_str());
     }
 
@@ -11000,7 +11355,7 @@ struct Studio {
             const bool on = sidebarTab == t, hot = ImGui::IsItemHovered();
             dl->AddRectFilled(ta, tb, col(on ? kPanel : hot ? kWidget : kHeader, 0.96f), 4 * scale, ImDrawFlags_RoundCornersRight);
             const int v0 = dl->VtxBuffer.Size;
-            dl->AddText(ImVec2(0, 0), col(on ? 0xffffff : kDim), tabs[t]);
+            dl->AddText(ImVec2(0, 0), col(on ? kStrong : kDim), tabs[t]);
             for (int v = v0; v < dl->VtxBuffer.Size; ++v) {   // turn it 90 degrees anticlockwise into the tab
                 ImDrawVert& vx = dl->VtxBuffer[v];
                 const float px = vx.pos.x, py = vx.pos.y;
@@ -11176,10 +11531,10 @@ struct Studio {
             ImGui::Dummy(ImVec2(w + 4 * scale, 0));
             ImGui::SameLine(0, 0);
             ImGui::TextDisabled("%s", what);
-            ImGui::SameLine(0, 16 * scale);
+            ImGui::SameLine(0, gapGroup());
         };
         ImGui::TextDisabled("Frame Studio %s", FRAME_VERSION);   // which build this is, bottom left
-        ImGui::SameLine(0, 20 * scale);
+        ImGui::SameLine(0, gapGroup());
         if (scene && tool == Tool::DrawFloor) { mouseHint(0, drawWhat == DrawWhat::Floor ? "Draw floor (Shift: erase)" : drawWhat == DrawWhat::Wall ? "Draw a wall" : "Place a seat, drag to aim it (Ctrl: a row)"); mouseHint(2, "Rotate View"); mouseHint(1, "Fly"); }
         else if (scene) { mouseHint(0, "Select (drag a selected item to move it)"); mouseHint(2, "Rotate View"); mouseHint(1, "Context Menu / Fly"); }
         std::string right;
@@ -11295,7 +11650,16 @@ struct Studio {
             if (std::find(installEnvs.begin(), installEnvs.end(), f) == installEnvs.end()) installEnvs.push_back(f);
     }
 
-    void startInstall(bool uninstall) {
+    // Uninstall's question: keep the environments installed (Yes), delete them too (No), or not at all (nothing).
+    static std::optional<bool> askKeepEnvironments(const char* where) {
+        const platform::Answer a = platform::ask("Uninstall Frame Home",
+            std::string("Remove Frame Home from ") + where + "?\n\nEverything Frame Home put there goes, and SteamVR gets its own "
+            "environment back.\n\nKeep the environments installed there?\n  Yes: keep them (a reinstall finds them again)\n  No: delete them too",
+            true, platform::Icon::Question);
+        if (a == platform::Answer::Cancel) return std::nullopt;
+        return a == platform::Answer::Yes;
+    }
+    void startInstall(bool uninstall, bool keepEnvs = true) {
         if (installing) return;
         if (saving) { setInstallStatus("Wait for the environment being saved to finish, then install."); return; }
         if (sending) { setInstallStatus("Wait for the send to the headset to finish, then install."); return; }   // (it's copying the same file)
@@ -11319,7 +11683,7 @@ struct Studio {
         if (installer.joinable()) installer.join();
         installing = true;
         const std::string host8 = hostArg();
-        installer = std::thread([this, uninstall, envs, openFenv, host8]() mutable {
+        installer = std::thread([this, uninstall, keepEnvs, envs, openFenv, host8]() mutable {
             auto done = [&](const std::string& m) { setInstallStatus(m); installing = false; };
             const std::wstring host = widen(host8);
             const std::wstring ssh = sshTool(L"ssh") + L"-o BatchMode=yes -o ConnectTimeout=8 " + host + L" ";
@@ -11364,12 +11728,13 @@ struct Studio {
                     if (rc != 0) return done("Copying " + narrow(f.filename().wstring()) + " failed: " + lastLine(out));
                 }
             }
-            setInstallStatus(uninstall ? "Restoring SteamVR's environment\u2026" : "Installing on the headset\u2026");
+            setInstallStatus(uninstall ? "Uninstalling Frame Home\u2026" : "Installing on the headset\u2026");
             out.clear();
             if (uninstall) {
-                rc = run(ssh + L"\"if [ -f frame-home/uninstall.sh ]; then sh frame-home/uninstall.sh uninstall; "
+                const std::wstring how = keepEnvs ? L"uninstall keep" : L"uninstall all";
+                rc = run(ssh + L"\"if [ -f frame-home/uninstall.sh ]; then sh frame-home/uninstall.sh " + how + L"; "
                          L"elif [ -f frame-home/.install/frame/install.sh ]; then "
-                         L"sed -i 's/\\r$//' frame-home/.install/frame/install.sh; sh frame-home/.install/frame/install.sh uninstall; "
+                         L"sed -i 's/\\r$//' frame-home/.install/frame/install.sh; sh frame-home/.install/frame/install.sh " + how + L"; "
                          L"elif [ -x frame-home/bin/frame-home ]; then frame-home/bin/frame-home --uninstall; fi\"", L"", out);
             } else {
                 rc = run(ssh + L"\"sed -i 's/\\r$//' frame-home/.install/frame/install.sh; sh frame-home/.install/frame/install.sh\"", L"", out);
@@ -11386,7 +11751,7 @@ struct Studio {
                 if (run(ssh + L"\"printf '" + widen(frameName(*shown)) + L"\\n' > frame-home/current\"", L"", out) != 0)
                     return done("Installed, but couldn't choose the first environment: " + lastLine(out));
             }
-            if (msg.empty()) msg = uninstall ? "SteamVR's environment restored" : "Installed";
+            if (msg.empty()) msg = uninstall ? "Frame Home uninstalled" : "Installed";
             msg[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(msg[0])));
             done(msg + (uninstall || envs.empty() ? "" : " (" + std::to_string(envs.size()) + (envs.size() == 1 ? " environment)" : " environments)")));
         });
@@ -11421,7 +11786,9 @@ struct Studio {
                       "environment whenever no game is running, and brings it back when a game quits. It is not a game or an extra app.",
                       true, Look::Primary))
             startInstall(false);
-        if (rowButton("Restore", "Give SteamVR its own environment back on the headset")) startInstall(true);
+        if (rowButton("Uninstall", "Removes Frame Home and everything it made from the headset and gives SteamVR its own environment\n"
+                                   "back. Asks whether to keep the environments installed on it."))
+            if (const std::optional<bool> keep = askKeepEnvironments("the headset")) startInstall(true, *keep);
         ImGui::EndDisabled();
         const std::string st = getInstallStatus();
         if (!st.empty()) hint(st.c_str());
@@ -11776,7 +12143,7 @@ struct Studio {
                 ImGui::SetTooltip("%s\n%s\nDouble-click to open it", m.name.c_str(), m.member.empty() ? m.path.c_str() : (m.path + " › " + m.member).c_str());
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) openIt = static_cast<int>(i);
             }
-            ImGui::SameLine(0, 4 * scale);
+            ImGui::SameLine(0, gapTight());
             ImGui::BeginGroup();
             ImGui::BeginDisabled(i == 0);
             if (ImGui::SmallButton("▲")) moveUp = static_cast<int>(i);
@@ -15026,7 +15393,8 @@ int runStudio(StudioWindow& window, const std::vector<std::string>& args) {
         std::fclose(f);
     }
     applyTheme(scale);
-    loadFonts(scale, window.pixelDensity());
+    float fontDensity = window.pixelDensity();   // (the fonts are drawn again when it changes: the frame loop)
+    loadFonts(scale, fontDensity);
     window.initImGui();
     ImGui_ImplVulkan_InitInfo ii = {};
     ii.Instance = r.instance();
@@ -15083,6 +15451,15 @@ int runStudio(StudioWindow& window, const std::vector<std::string>& args) {
         benchWait += std::chrono::duration<double, std::milli>(w1 - w0).count();
         benchPump += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w1).count();
         if (window.minimized()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+        // Moved to a display of another density (Wayland and macOS: 100% to 150%, a Retina screen), or Wayland told the
+        // window its scale only once it was shown: the fonts drawn again at it, so text stays sharp.
+        if (const float density = window.pixelDensity(); std::fabs(density - fontDensity) > 0.01f) {
+            fontDensity = density;
+            ImGui::GetIO().Fonts->Clear();
+            loadFonts(scale, density);
+            ImGui_ImplVulkan_CreateFontsTexture();   // (waits for the queue, then replaces the old one)
+            std::fprintf(stderr, "[studio] fonts redrawn for density %.2f\n", density);
+        }
         if (g_resizeW && g_resizeH) {
             ImGui_ImplVulkan_SetMinImageCount(3);
             ImGui_ImplVulkanH_CreateOrResizeWindow(r.instance(), r.physicalDevice(), r.device(), &g_wd, r.queueFamily(), nullptr,
@@ -15405,24 +15782,42 @@ class GlfwWindow : public StudioWindow {
 public:
     GlfwWindow() {
         glfwInitVulkanLoader(vkGetInstanceProcAddr);   // (volk's: GLFW then needs no Vulkan library of its own)
+#ifndef __APPLE__
+        // Wayland when the session is Wayland and this build has it (GLFW's own choice); FRAME_STUDIO_X11=1: XWayland,
+        // should a compositor misbehave with it.
+        if (const char* x = std::getenv("FRAME_STUDIO_X11"); x && *x && std::strcmp(x, "0") != 0)
+            glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
+#endif
+        glfwSetErrorCallback([](int code, const char* what) { std::fprintf(stderr, "GLFW error %d: %s\n", code, what ? what : ""); });
         if (!glfwInit()) return;
+        wayland_ = glfwGetPlatform() == GLFW_PLATFORM_WAYLAND;
+        std::fprintf(stderr, "window system: %s\n", wayland_ ? "Wayland" : glfwGetPlatform() == GLFW_PLATFORM_X11 ? "X11" : "other");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 #ifdef __APPLE__
         glfwWindowHint(GLFW_COCOA_RETINA_FRAMEBUFFER, GLFW_TRUE);
+#else
+        // The name the desktop matches to frame-studio.desktop (platform::registerDesktop): its icon in
+        // the task bar and the app menu's entry, on Wayland (app id) and X11 (WM_CLASS) alike.
+        glfwWindowHintString(GLFW_WAYLAND_APP_ID, "frame-studio");
+        glfwWindowHintString(GLFW_X11_CLASS_NAME, "frame-studio");
+        glfwWindowHintString(GLFW_X11_INSTANCE_NAME, "frame-studio");
 #endif
-        // 1600 x 960 (in the display's own units), never bigger than the screen's free area, centred on it.
+        // 1600 x 960 (in the display's own units), never bigger than the screen's free area, centred on it. Wayland
+        // sizes windows in scaled units already, and places them itself.
         GLFWmonitor* monitor = glfwGetPrimaryMonitor();
         int wx = 0, wy = 0, ww = 1600, wh = 960;
         if (monitor) glfwGetMonitorWorkarea(monitor, &wx, &wy, &ww, &wh);
-        const float s = contentScale(monitor);
+        const float s = wayland_ ? 1.0f : contentScale(monitor);
+        if (wayland_ && monitor) { ww = static_cast<int>(ww / contentScale(monitor)); wh = static_cast<int>(wh / contentScale(monitor)); }
         const int winW = std::min(static_cast<int>(1600 * s), ww), winH = std::min(static_cast<int>(960 * s), wh);
         window_ = glfwCreateWindow(winW, winH, "Frame Studio", nullptr, nullptr);
         if (!window_) return;
-        glfwSetWindowPos(window_, wx + (ww - winW) / 2, wy + (wh - winH) / 2);
+        if (!wayland_) glfwSetWindowPos(window_, wx + (ww - winW) / 2, wy + (wh - winH) / 2);
         glfwSetWindowSizeLimits(window_, 900, 560, GLFW_DONT_CARE, GLFW_DONT_CARE);
 #ifndef __APPLE__
-        {   // the window's icon: frame-studio.png beside the program (macOS takes the bundle's .icns instead)
+        if (!wayland_) {   // the window's icon: frame-studio.png beside the program (macOS takes the bundle's .icns
+                           // instead; Wayland, the .desktop file's)
             std::ifstream in(exeDir() / "frame-studio.png", std::ios::binary);
             const std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             int w = 0, h = 0, c = 0;
@@ -15462,18 +15857,20 @@ public:
     bool ok() const { return window_ != nullptr; }
 
     void* nativeHandle() override { return window_; }
+    // macOS and Wayland work in scaled units and hand over a framebuffer at the display's density (2 on Retina, 1.25
+    // at KDE's 125%): the UI stays at 1 and its fonts are drawn at the density. X11 works in pixels: the UI scales.
     float uiScale() override {
 #ifdef __APPLE__
-        return 1.0f;   // macOS works in points and draws them at the display's density itself
+        return 1.0f;
 #else
-        return contentScale(glfwGetPrimaryMonitor());
+        return wayland_ ? 1.0f : windowScale();
 #endif
     }
     float pixelDensity() override {
 #ifdef __APPLE__
-        return contentScale(glfwGetPrimaryMonitor());   // 2 on Retina
+        return contentScale(glfwGetPrimaryMonitor());
 #else
-        return 1.0f;
+        return wayland_ ? windowScale() : 1.0f;
 #endif
     }
     std::vector<std::string> vulkanInstanceExtensions() override {
@@ -15498,8 +15895,15 @@ public:
     bool focused() override { return glfwGetWindowAttrib(window_, GLFW_FOCUSED) != 0; }
     void waitForInput(double seconds) override { glfwWaitEventsTimeout(seconds); }
     double displayFps() override {
-        // the display holding the window's centre
         int x = 0, y = 0, w = 0, h = 0, count = 0;
+        if (wayland_) {   // (Wayland doesn't say where a window is: the fastest display, so the pacer never holds it back)
+            double best = 0;
+            GLFWmonitor** monitors = glfwGetMonitors(&count);
+            for (int i = 0; i < count; ++i)
+                if (const GLFWvidmode* mode = glfwGetVideoMode(monitors[i])) best = std::max(best, static_cast<double>(mode->refreshRate));
+            return best > 1 ? best : 60.0;
+        }
+        // the display holding the window's centre
         glfwGetWindowPos(window_, &x, &y);
         glfwGetWindowSize(window_, &w, &h);
         GLFWmonitor** monitors = glfwGetMonitors(&count);
@@ -15528,8 +15932,15 @@ private:
         if (monitor) glfwGetMonitorContentScale(monitor, &sx, &sy);
         return std::max(1.0f, sx);
     }
+    // the scale of the display the window is on (the primary one's before it's open)
+    float windowScale() const {
+        float sx = 0, sy = 0;
+        if (window_) glfwGetWindowContentScale(window_, &sx, &sy);
+        return sx > 0 ? std::max(1.0f, sx) : contentScale(glfwGetPrimaryMonitor());
+    }
 
     GLFWwindow* window_ = nullptr;
+    bool wayland_ = false;
 };
 #endif
 
@@ -15564,13 +15975,23 @@ bool loadVulkan() {
 }
 
 int main(int argc, char** argv) {
+#ifndef __APPLE__
+    // (the installer: the app menu, icons and file types, then out; before the log opens, so it keeps the last run's)
+    if (argc > 1 && std::strcmp(argv[1], "--register-desktop") == 0) {
+        platform::registerDesktop();
+        return 0;
+    }
+#endif
     if (!std::freopen((dataDir() / "studio.log").c_str(), "w", stderr)) std::perror("studio.log");   // (logs to the terminal then)
+    else std::setvbuf(stderr, nullptr, _IOLBF, 0);   // (a line at a time: a crash or a kill keeps what was written)
     std::vector<std::string> args(argv + 1, argv + argc);
 #ifdef __APPLE__
     // Started from Finder, macOS may add a "-psn_..." process serial number argument: not a home.
     args.erase(std::remove_if(args.begin(), args.end(), [](const std::string& a) { return a.rfind("-psn_", 0) == 0; }), args.end());
 #endif
     if (!loadVulkan()) return fail("Vulkan isn't available on this computer. Install your graphics driver's Vulkan support.");
+    // (before the window opens: on Wayland the task bar finds its icon through the .desktop file as it appears)
+    if (args.empty() || (args[0] != "--selftest" && args[0] != "--autocheck")) platform::registerDesktop();
     GlfwWindow window;
     if (!window.ok()) return fail("Couldn't open a window (GLFW).");
     return runStudio(window, args);

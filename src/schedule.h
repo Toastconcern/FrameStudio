@@ -77,13 +77,23 @@ inline std::string text(const Schedule& s) {
     return out;
 }
 
+// The local time of `t` (localtime_r isn't on Windows; localtime_s is, with its arguments the other way round).
+inline std::tm localTime(std::time_t t) {
+    std::tm out{};
+#ifdef _WIN32
+    localtime_s(&out, &t);
+#else
+    localtime_r(&t, &out);
+#endif
+    return out;
+}
+
 // Monday 0 .. Sunday 6 (tm_wday is Sunday 0).
 inline int weekday(const std::tm& t) { return (t.tm_wday + 6) % 7; }
 
 // When entry e last came at or before `now`, within the last 8 days; -1 never (no days ticked).
 inline std::time_t lastTime(const Entry& e, std::time_t now) {
-    std::tm today{};
-    localtime_r(&now, &today);
+    const std::tm today = localTime(now);
     for (int back = 0; back < 8; ++back) {
         std::tm t = today;
         t.tm_mday -= back;
@@ -100,8 +110,7 @@ inline std::time_t lastTime(const Entry& e, std::time_t now) {
 
 // When entry e next comes after `now`; -1 never.
 inline std::time_t nextTime(const Entry& e, std::time_t now) {
-    std::tm today{};
-    localtime_r(&now, &today);
+    const std::tm today = localTime(now);
     for (int ahead = 0; ahead < 8; ++ahead) {
         std::tm t = today;
         t.tm_mday += ahead;

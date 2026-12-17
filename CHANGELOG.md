@@ -4,7 +4,7 @@ Newest first. When this file changed since the last release, the next release's 
 and the notes post to the Discord's #releases channel: add a section at the top in the push you want announced.
 The version: VERSION (major.minor) and the commits since VERSION changed, so the commit that bumps VERSION is .0.
 
-## v0.2.10
+## v0.3.0
 
 ### Frame Home
 - Floating windows stay where you put them in your home: they're fixed in the world, not to you, and come along

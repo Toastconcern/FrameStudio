@@ -85,7 +85,11 @@ FH_HELPERS = (
     'function __fhUnsize(w){const s0=__fhGetScale(w);__fhHasHeight(w)&&__fhHeight(w,null);if(Math.abs(s0-1)<.002)return;'
     'const gen=w.m_fhGlide=(w.m_fhGlide||0)+1,t0=performance.now(),T=240,step=()=>{if(gen!==w.m_fhGlide)return;'
     'const k=Math.min(1,(performance.now()-t0)/T),e=1-Math.pow(1-k,3);__fhSetScale(w,s0+(1-s0)*e);k<1&&setTimeout(step,8)};step()}'
-    'function __fhDrag(on){on=!!on;if(__fhDragOn!=on){__fhDragOn=on;on||__fhTarget(-1);__fhSet("drag",on)}}'
+    'function __fhDrag(on){on=!!on;if(__fhDragOn!=on){__fhDragOn=on;on||__fhTarget(-1);__fhSet("drag",on);'
+    # picked up: out of the windows walls hide straight away (the others as last measured); let go of: measured again
+    'on?__fhPubHeld():setTimeout((()=>__fhPublish(!0)),700)}}'
+    'function __fhPubHeld(){try{const j=JSON.stringify([...__fhWins].filter(__fhOut).map((w=>__fhSeen.get(__fhKey(w.props.frame)))).filter(Boolean));'
+    'j!==__fhPubbed&&(__fhPubbed=j,__fhSet("windows",j))}catch(e){console.warn("[framehome] held",e)}}'
     # the spot the carried window would go onto (its index in "spots", -1 none), told to Frame Home to light it up; with
     # fit, where the window will be on it (its width, height and middle across and up the spot), so its outline hugs it
     'function __fhTarget(i,fit){const v=i>=0&&fit?i+" "+fit.map((x=>x.toFixed(3))).join(" "):String(i);v!==__fhTgtSent&&(__fhTgtSent=v,__fhSet("target",v))}'
@@ -249,17 +253,19 @@ FH_HELPERS = (
     '__fhLog(i+": key="+(f&&__fhKey(f))+" name="+(f&&__fhName(f))+" dock="+(f&&f.docking.dockLocation)+" parent="+w.state.sParentDevice+" world="+__fhWorld(w)'
     '+" xf="+JSON.stringify(w.state.xfTransform&&w.state.xfTransform.translation)+" measure="+JSON.stringify(m)+" pick="+JSON.stringify(m&&__fhPick(m.c)&&__fhPick(m.c).sp.i))}'
     'for(const sp of __fhSpots)__fhLog("spot "+sp.i+" snap="+sp.snap+" "+r(sp.w)+"x"+r(sp.h)+" at "+JSON.stringify(sp.p)+" q="+JSON.stringify(sp.q));return}'
-    'if("gpose"==v[0]){const A=__fhA();__fhSet("glide",Date.now()+" 50 400 0.5 0 0 0.9238795 0 0.3826834 0");const out=[];for(let n=0;n<14;n++){try{const[p]=VRHTML.GetPose("%(G)s",a.muq.Standing);'
-    'const l=VRHTML.ChangeBasis(p.xfDeviceToAbsoluteTracking,__fhA().xfDeviceToAbsoluteTracking);out.push(Math.round(l.translation.x*1e3)+"/"+(l.rotation.y).toFixed(2))}catch(e){out.push("x")}await __fhWait(40)}'
-    'return void __fhLog("gpose "+out.join(" "))}'
-    'if("lasers"==v[0]){const mb=new a._nH;await mb.Init("framehome_test_"+Date.now());const x=await Promise.race([mb.SendMessageAndWaitForResponse("lasermouse",{type:"dump_laser_overlays"},"dump_laser_overlays_response"),__fhWait(2e3).then((()=>"timeout"))]);'
-    'return void __fhLog("lasers: "+JSON.stringify(x).slice(0,3e3))}'
-    'if("input"==v[0]){const mb=new a._nH;let n=0;mb.RegisterHandler("update_component_states",(e=>{n++<40&&__fhLog("input "+e.device+" "+JSON.stringify(e.components).slice(0,600))}));await mb.Init("framehome_test_"+Date.now());'
-    'for(const d of (v[1]||"/user/hand/left,/user/hand/right").split(","))mb.SendMessage(a.mXc,{type:"request_input_state_updates",device_path:d,returnAddress:mb.name});'
-    'await __fhWait(1e3*(+v[2]||4));for(const d of (v[1]||"/user/hand/left,/user/hand/right").split(","))mb.SendMessage(a.mXc,{type:"cancel_input_state_updates",device_path:d,returnAddress:mb.name});return void __fhLog("input: "+n+" updates")}'
-    'if("pose"==v[0]){for(const d of["/user/hand/left","/user/hand/right"]){let p=null;try{[p]=VRHTML.GetPose(d,a.muq.Standing)}catch(e){p=String(e)}__fhLog("pose "+d+" "+JSON.stringify(p).slice(0,500))}'
-    'return void __fhLog("focus top "+JSON.stringify(a.uS7.getInstance&&0)+" mbname? "+typeof a._nH+" "+typeof a.mXc)}'
     'const w=isNaN(+v[1])?ws.find((x=>x.props.frame&&__fhKey(x.props.frame)==v[1])):ws[+v[1]];if(!w)return void __fhLog("no window "+v[1]);const f=w.props.frame;'
+    # "release <n>" / "focus <n>": window n lets go of the controllers as a click away does, or takes them as a click on it
+    'if("look"==v[0]){const L=__fhLook(),m=await __fhMeasure(w),q=m&&m.r&&__fhQm(m.r,m.u),e=q&&{c:[m.c.x,m.c.y,m.c.z],q:[q.w,q.x,q.y,q.z],w:m.w,h:m.h};'
+    'return void __fhLog("look: head="+JSON.stringify(L)+" window="+JSON.stringify(e)+" looking="+!!(L&&e&&__fhSees(L,e))+" focus="+__fhGameIn(f)+" dashopen="+__fhGet("dashopen"))}'
+    'if("release"==v[0]||"focus"==v[0]){const i=f.activePage&&f.activePage.inputFocus;if(!i)return void __fhLog("no input focus");'
+    '"release"==v[0]?i.RemoveInputFocus():i.PushInputFocus();await __fhWait(800);return void __fhLog(v[0]+": focus="+__fhGameIn(f)+" gamefocus="+__fhGet("gamefocus"))}'
+    # "lag <n> [seconds] [metres]": the anchor swayed by the driver (framehome.wiggle) while window n is measured over
+    # and over: its middle in the anchor's space should stay still (it rides the anchor); how far it wanders is the lag.
+    'if("lag"==v[0]){const secs=+v[2]||4,amp=+v[3]||.3,sp=a=>a.length?Math.round(1e3*(Math.max(...a)-Math.min(...a))):-1,base=[];'
+    'for(let n=0;n<8;n++){const m=await __fhMeasure(w);m&&base.push(m.c.x)}'
+    '__fhSet("wiggle",Date.now()+" "+secs+" "+amp);await __fhWait(300);const t0=performance.now(),cx=[],cz=[],ax=[];let n=0,fail=0;'
+    'for(;performance.now()-t0<1e3*(secs-.5);){const m=await __fhMeasure(w),A=__fhA();n++;if(!m){fail++;continue}cx.push(m.c.x),cz.push(m.c.z),A&&ax.push(A.xfDeviceToAbsoluteTracking.translation.x)}'
+    'return void __fhLog("lag "+__fhName(f)+" dock="+f.docking.dockLocation+" parent="+w.state.sParentDevice+": "+n+" measures ("+fail+" failed); anchor swayed "+sp(ax)+" mm; window in the anchor\'s space wandered x "+sp(cx)+" z "+sp(cz)+" mm (still: "+sp(base)+" mm)")}'
     'if("measure"==v[0]){const p=f&&f.activePage;__fhLog("page="+!!p+" getAnchor="+!!(p&&p.GetPanelAnchorID)+" mainPanelID="+(p&&p.mainPanelID)+" sgid="+(p&&p.mainPanelSGID));if(!p||!p.GetPanelAnchorID)return;'
     'for(const o of[a.OiK.CenterLeft,a.OiK.CenterRight,a.OiK.TopCenter,a.OiK.BottomCenter,a.OiK.BottomRight]){const id=p.GetPanelAnchorID(o),full=__fhSG(id);'
     'try{const x=await Promise.race([a.uS7.getInstance().requestSGTransform(full,0),__fhWait(2e3).then((()=>"timeout"))]);__fhLog("anchor "+o+" id="+id+" full="+full+" -> "+JSON.stringify(x))}'
@@ -326,17 +332,72 @@ FH_HELPERS = (
     'if(Math.abs(dn)<1e-4)return!1;const t=((c.x-o.x)*n.x+(c.y-o.y)*n.y+(c.z-o.z)*n.z)/dn;if(t<0)return!1;'
     'const l=__fhRot(__fhInv(q),__fhSub({x:o.x+dir.x*t,y:o.y+dir.y*t,z:o.z+dir.z*t},c)),m=.2+.1*Math.max(e.w||e.h,e.h);'
     'return Math.abs(l.x)<=(e.w||1.6*e.h)/2+m&&Math.abs(l.y)<=e.h/2+m}'
-    'function __fhClicked(d){const held=[...__fhWins].filter((w=>{const f=w.props.frame,p=f&&f.activePage;return __fhOut(w)&&p&&p.inputFocus&&p.inputFocus.mainPanelHasFocus}));'
+    # A theater screen counts too: clicking away from a game's theater screen lets go of it as from a window in the world
+    # (it's measured at the click: theater screens aren't in the windows Frame Home is told about).
+    'function __fhThOut(w){const f=w.props.frame;return!!(f&&w.state.xfTransform&&f.docking.dockLocation==a.yWq.Theater&&!f.docking.beingDragged)}'
+    'function __fhClicked(d){const held=[...__fhWins].filter((w=>{const f=w.props.frame,p=f&&f.activePage;return(__fhOut(w)||__fhThOut(w))&&p&&p.inputFocus&&p.inputFocus.mainPanelHasFocus}));'
     'if(!held.length||__fhDragOn)return;if([...__fhWins].some((w=>{const p=w.props.frame&&w.props.frame.activePage;return p&&p.keyboard&&p.keyboard.isKeyboardVisible})))return;'
     'const aim=__fhAim(d);if(!aim)return;const o=aim.x.translation,rq=aim.x.rotation,ws=[...__fhSeen.values()];'
+    'const th=[...__fhWins].filter(__fhThOut);'
+    'Promise.all(th.map((w=>__fhMeasure(w).then((m=>{const q=m&&m.r&&__fhQm(m.r,m.u);return q?{c:[m.c.x,m.c.y,m.c.z],q:[q.w,q.x,q.y,q.z],w:m.w,h:m.h}:null}),(()=>null))))).then((ts=>{'
+    'if(ts.some((t=>!t)))return;const all=ws.concat(ts);'   # (a theater screen that couldn't be measured: kept, as if clicked on)
     'const tilts=aim.tip?[0]:[0,-15,-30,-45,-60];for(const t of tilts){const r=t*Math.PI/360,q={w:Math.cos(r),x:Math.sin(r),y:0,z:0},'
-    'dir=__fhRot(rq,__fhRot(q,{x:0,y:0,z:-1}));if(ws.some((e=>__fhNear(o,dir,e))))return}'
+    'dir=__fhRot(rq,__fhRot(q,{x:0,y:0,z:-1}));if(all.some((e=>__fhNear(o,dir,e))))return}'
     # (and what the click did: a window or menu it landed on takes the controllers itself; only if the held one still
     # has them a moment later is it let go of)
     'setTimeout((()=>{for(const w of held){const p=w.props.frame&&w.props.frame.activePage;if(p&&p.inputFocus&&p.inputFocus.mainPanelHasFocus){'
-    'p.inputFocus.RemoveInputFocus();console.log("[framehome] clicked away: "+__fhName(w.props.frame)+" lets go of the controllers")}}}),200)}'
+    'p.inputFocus.RemoveInputFocus();console.log("[framehome] clicked away: "+__fhName(w.props.frame)+" lets go of the controllers")}}}),200)}))}'
     '__fhInputInit();'
-    '__fhSet("drag",!1),__fhSet("target","-1");setInterval(__fhPoll,500);setInterval(__fhTrack,100);'   # (a dashboard that restarted mid-carry left it on)
+    # A game's theater screen up or not, for Frame Home to dim the room as SteamVR dims Aurora (framehome.theater)
+    # and a game holding the controllers (its window clicked into: SteamVR gives it the gamepad), for Frame Home's sticks
+    # to stop walking you meanwhile (framehome.gamefocus); clicking away gives them back (__fhClicked)
+    # (only the game's own panel having focus counts: its controls bar taking focus doesn't give the game the controllers.
+    # Let go of here (looked or clicked away): walking at once; lost otherwise: after 0.12 s, so a flicker never walks you)
+    #
+    # Settings > Game controls (framehome.gamecontrols): 0 Look, 1 Click + look, 2 Click, 3 Off.
+    # Look: a game window you look away from (for 0.2 s, the Steam menu closed) lets go of the controllers, and takes them
+    # back when you look at it again (0.1 s). Click + look: only the letting go. Click and Off: looking does nothing, if nothing else was clicked meanwhile. Your head's line of sight
+    # against the window, in the anchor's space: a window in the world from the windows already measured, a theater
+    # screen measured twice a second (it isn't among those).
+    'function __fhGameIn(f){const p=f&&f.activePage,i=p&&p.inputFocus;return!!(i&&i.supportsGamepadFocus&&i.mainPanelHasFocus)}'
+    # (looked at from the front only: your head on the side the picture faces, +z of the window; its back isn't it)
+    'function __fhSees(L,e){const q=__fhQ(...e.q);if(!q)return!1;const n=__fhRot(q,{x:0,y:0,z:1});'
+    'return(L.o.x-e.c[0])*n.x+(L.o.y-e.c[1])*n.y+(L.o.z-e.c[2])*n.z>0&&__fhNear(L.o,L.d,e)}'
+    'function __fhLook(){const A=__fhA();if(!A)return null;try{const[h]=VRHTML.GetPose("/user/head",a.muq.Standing);if(!h||!h.bPoseIsValid)return null;'
+    'const x=VRHTML.ChangeBasis(h.xfDeviceToAbsoluteTracking,A.xfDeviceToAbsoluteTracking);return{o:x.translation,d:__fhRot(x.rotation,{x:0,y:0,z:-1})}}catch(e){return null}}'
+    'let __fhLA=null,__fhLT=0,__fhThBusy=!1,__fhThAt=0,__fhFN=null;const __fhThE=new Map;'
+    # (a theater screen measured twice a second while there is one; a window in the world as last measured)
+    'function __fhThRefresh(now){if(__fhThBusy||now-__fhThAt<500)return;const w=[...__fhWins].find(__fhThOut);if(!w)return;const k=__fhKey(w.props.frame);if(!k)return;'
+    '__fhThBusy=!0,__fhThAt=now;__fhMeasure(w).then((m=>{const q=m&&m.r&&__fhQm(m.r,m.u);q&&__fhThE.set(k,{c:[m.c.x,m.c.y,m.c.z],q:[q.w,q.x,q.y,q.z],w:m.w,h:m.h})}),(()=>0)).then((()=>{__fhThBusy=!1}))}'
+    'function __fhEntry(w){const f=w.props.frame,k=f&&__fhKey(f);return k?__fhOut(w)?__fhSeen.get(k):__fhThOut(w)?__fhThE.get(k):null:null}'
+    'function __fhHasMain(w){const p=w.props.frame&&w.props.frame.activePage;return!!(p&&p.inputFocus&&p.inputFocus.mainPanelHasFocus)}'
+    # Both sticks clicked (Frame Home asks, framehome.focus): the window you look at, from the front, takes the controllers
+    # (the nearest, if more than one is in your line of sight); looking at nothing, or at the window that has them, lets
+    # them go. framehome.focusdone says whether it did either ("<ask>|1"), for Frame Home's buzz: no buzz, nothing done.
+    'function __fhFocusAsk(){const n=__fhGet("focus");if(null==__fhFN)return void(__fhFN=n||"");if(!n||n===__fhFN)return;__fhFN=n;'
+    'const done=d=>__fhSet("focusdone",n+"|"+(d?1:0));if(3==__fhMode())return void done(!1);const L=__fhLook();if(!L)return void(done(!1),console.log("[framehome] focus: no head pose"));let hit=null,best=1e9;'
+    'for(const w of __fhWins){const e=__fhEntry(w);if(!e||!__fhSees(L,e))continue;const d=Math.hypot(e.c[0]-L.o.x,e.c[1]-L.o.y,e.c[2]-L.o.z);d<best&&(best=d,hit=w)}'
+    'const held=[...__fhWins].filter(__fhHasMain);__fhLA=null,__fhLT=0;'
+    'if(hit&&!held.includes(hit)){const i=hit.props.frame.activePage&&hit.props.frame.activePage.inputFocus;i&&i.PushInputFocus();done(!!i);console.log("[framehome] focus: "+__fhName(hit.props.frame)+" (looked at)");return}'
+    'for(const w of held)w.props.frame.activePage.inputFocus.RemoveInputFocus();done(held.length>0);if(!held.length)return void console.log("[framehome] focus: nothing looked at, nothing to let go of");'
+    '__fhGFnow=!0;console.log("[framehome] focus: none, back to walking"+(hit?" (clicked again on "+__fhName(hit.props.frame)+")":""))}'
+    'function __fhMode(){const m=+__fhGet("gamecontrols");return m>=0&&m<=3?m:0}'
+    'function __fhGaze(now){const mode=__fhMode();if(mode>=2||"1"==__fhGet("dashopen"))return void(__fhLT=0);const L=__fhLook();if(!L)return void(__fhLT=0);let gw=null,on=!1;'
+    'for(const w of __fhWins){const f=w.props.frame,i=f&&f.activePage&&f.activePage.inputFocus;if(!i||!i.supportsGamepadFocus||!(__fhOut(w)||__fhThOut(w)))continue;'
+    'if(i.mainPanelHasFocus){gw=w,on=!0;break}__fhLA&&__fhKey(f)===__fhLA&&(gw=w)}if(!gw)return void(__fhLA=null,__fhLT=0);'
+    'const f=gw.props.frame,k=__fhKey(f),e=__fhEntry(gw);'
+    'if(!e)return void(__fhLT=0);const look=__fhSees(L,e),want=on?!look:0==mode&&look&&__fhLA===k;if(!want)return void(__fhLT=0);'
+    'if(!__fhLT)return void(__fhLT=now);if(now-__fhLT<(on?200:100))return;__fhLT=0;const i=f.activePage.inputFocus;'
+    'if(on){i.RemoveInputFocus(),__fhLA=k,__fhGFnow=!0,console.log("[framehome] looked away: "+__fhName(f)+" lets go of the controllers");return}'
+    'if([...__fhWins].some((w=>{const p=w.props.frame&&w.props.frame.activePage;return p&&p.inputFocus&&p.inputFocus.mainPanelHasFocus})))return void(__fhLA=null);'
+    'i.PushInputFocus(),__fhLA=null,console.log("[framehome] looked back: "+__fhName(f)+" takes the controllers")}'
+    'let __fhTheater=null,__fhGF=null,__fhGFoff=0,__fhGFnow=!1;function __fhTheaterPoll(){try{const t=!!C.JJ.isTheaterMode;if(t!==__fhTheater){__fhTheater=t;__fhSet("theater",t?"1":"0");console.log("[framehome] theater "+t)}}catch(e){}'
+    'const now=Date.now();try{__fhThRefresh(now),__fhFocusAsk(),__fhGaze(now)}catch(e){console.warn("[framehome] gaze",e)}'
+    'try{let g="";for(const w of __fhWins){const f=w.props.frame;if(__fhGameIn(f)){g=__fhName(f)||"a game";break}}'
+    'if(g)__fhGFoff=0,__fhGFnow=!1;else if(__fhGF&&!__fhGFnow){if(!__fhGFoff)__fhGFoff=now;if(now-__fhGFoff<120)return}__fhGFnow=!1;'
+    'if(g!==__fhGF){__fhGF=g;__fhSet("gamefocus",g?"1":"0");console.log("[framehome] controllers: "+(g?g+" has them":"back to walking"))}}catch(e){}}'
+    'setInterval(__fhTheaterPoll,50);'
+    '__fhSet("drag",!1),__fhSet("target","-1"),__fhSet("gamefocus","0");setInterval(__fhPoll,500);setInterval(__fhTrack,100);'   # (a dashboard that restarted mid-carry left it on)
 )
 
 # The windows' own code, after EDITS: each window known to the helpers; carrying one and letting go of it.
@@ -354,6 +415,11 @@ WINDOW_EDITS = [
 # systemui.js: a frame's main panel height, settable (a snap zone's size; a layout's): an observable each frame's size
 # keeps, used while it's in the world.
 THEATER_EDITS = [
+    # The theater screen drawn as floating windows are (hung from the anchor, placed by the compositor every frame);
+    # it stays a theater screen (its size, curve, place and the room dimming): SteamVR's own theater layout trailed
+    # the world as you walked and swam as you turned your head.
+    ('render(){return this.props.frame&&this.state.xfTransform?this.props.frame.docking.dockLocation==a.yWq.Theater?this.renderTheaterFrame():this.renderFloatingFrame():null}',
+     'render(){return this.props.frame&&this.state.xfTransform?this.props.frame.docking.dockLocation==a.yWq.Theater&&!this.state.sParentDevice?this.renderTheaterFrame():this.renderFloatingFrame():null}'),
     # A game's theater screen goes where SteamVR puts it, but in the world: it doesn't follow you as you walk.
     ('case a.yWq.Theater:const e=yt(this.props.frame);e&&this.setState({xfTransform:e})}}requestDashboardSnapTransform',
      'case a.yWq.Theater:const e=__fhTh(yt(this.props.frame));e&&this.setState({xfTransform:e,sParentDevice:St(a.yWq.Theater)})}}requestDashboardSnapTransform'),
@@ -361,8 +427,6 @@ THEATER_EDITS = [
      '===a.yWq.Theater){const e=__fhTh(yt(this.props.frame));e&&this.setState({xfTransform:e,sParentDevice:St(a.yWq.Theater)})}}),100)'),
     # and hangs from the anchor as floating windows do (parent_path), not through transform_path, which trailed the
     # anchor a frame or more as you walked: the screen lagged behind the world.
-    ('o.createElement(a.dLy,{parent_path:void 0},o.createElement(a.dLy,{transform_path:this.state.sParentDevice,transform:this.state.xfTransform}',
-     'o.createElement(a.dLy,{parent_path:this.state.sParentDevice||void 0},o.createElement(a.dLy,{transform:this.state.xfTransform}'),
 ]
 
 SIZE_EDITS = [
@@ -400,8 +464,21 @@ def patched(text, edits, what):
         text = text.replace(old, new)
     return text, None
 
+# Writeback in small steps: by default the kernel lets ~3 GB of a game download pile up unwritten and then writes it in
+# one go, and the headset's tracking, saving its map to the same disk, waits behind it (the world hitches while a game
+# installs). Set at every boot with the patch (/proc only: nothing in /etc); restore puts the kernel's ratios back.
+WRITEBACK = {'vm/dirty_background_bytes': '67108864', 'vm/dirty_bytes': '268435456'}
+WRITEBACK_DEFAULT = {'vm/dirty_background_ratio': '10', 'vm/dirty_ratio': '20'}
+
+def writeback(values):
+    for key, value in values.items():
+        try:
+            with open('/proc/sys/' + key, 'w') as f: f.write(value)
+        except OSError as e: print('patch: %s not set (%s)' % (key, e))
+
 def apply():
     unmount_all()
+    writeback(WRITEBACK)
     scripts = loaded_scripts()
     windows = next((f for f in scripts if 'endFloatingWindowMoveInternal' in open(f, encoding='utf-8').read()), None)
     if not windows: sys.exit('patch: no SteamVR dashboard script with floating windows found')
@@ -439,6 +516,7 @@ if mode == 'apply': apply()
 elif mode == 'unmount': unmount_all()
 elif mode == 'restore':
     unmount_all()
+    writeback(WRITEBACK_DEFAULT)
     if os.path.exists(UNIT):
         subprocess.run(['systemctl', 'disable', 'framehome-dashboard.service'])
         os.remove(UNIT); subprocess.run(['systemctl', 'daemon-reload'])

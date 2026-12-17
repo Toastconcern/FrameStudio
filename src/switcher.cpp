@@ -34,6 +34,7 @@
 #include "world_apps.h"
 #include "schedule.h"
 #include "file_hash.h"
+#include "background_calm.h"
 
 #include <openvr.h>
 
@@ -2286,14 +2287,14 @@ struct Panel {
     // ── Settings ──
     // Rows 0-4 graphics, 5-9 and 10-11 movement, 12-14 the home, 15-19 the Debug page.
     // 22-24: eye height, windows staying in the world, which windows. 28: the home's sound during a game.
-    // 29: walls hiding windows.
-    static constexpr int kRowCount = 30;
+    // 29: walls hiding windows. 30: switching the sticks between a 2D game and walking.
+    static constexpr int kRowCount = 31;
     static constexpr const char* kRows[kRowCount] = {"Resolution", "Anti-aliasing", "Texture filtering", "Foveated rendering", "Foveation strength",
                                                      "Walking", "Teleport", "Turning", "Snap turn angle", "Walking speed",
                                                      "Comfort vignette", "Seat markers", "Volume", "Animations", "Behind the Steam menu",
                                                      "View", "World layer", "See-through surfaces", "Cut-out surfaces", "Sky", "Frame rate", "Keep cool",
                                                      "Eye height", "Windows stay in the world", "App windows", "Quality", "Texture detail",
-                                                     "Smooth shading", "During games", "Walls hide windows"};
+                                                     "Smooth shading", "During games", "Walls hide windows (experimental)", "Game controls"};
     static constexpr const char* kHelp[kRowCount] = {
         "Auto keeps every frame on time and sharpens whenever the home is light enough.",
         "Smooths jagged edges. 4x looks best; lower is faster.",
@@ -2324,7 +2325,8 @@ struct Panel {
         "Keeps textures crisp further away. Sharpest can shimmer a little on fine patterns in the distance.",
         "Shades every anti-aliasing sample on its own: no shimmer on shiny or finely detailed surfaces. Costs GPU time; needs anti-aliasing on.",
         "How loud the environment's sound is while a game in a window is playing, so you hear the game over it. Muted pauses it.",
-        "Walls and furniture in front of a floated window hide that part of it, as if it were really there. Off: windows always show in full."};
+        "Experimental. Walls and furniture in front of a floated window hide that part of it, as if it were really there. Off (the default): windows always show in full.",
+        "How the sticks switch between a 2D game and walking you. Look: looking at the game's screen plays it, looking away walks. Click + look: click both sticks while looking at the game to play it; looking away walks. Click: click both sticks to play and again to walk. Off: the sticks walk you and the game gets them too."};
     std::vector<std::string> options(int row) const {
         switch (row) {
             case 0: return {"Auto", "80%", "100%", "120%", "140%", "160%", "180%"};
@@ -2350,6 +2352,7 @@ struct Panel {
             case 23: return {"On", "Off"};
             case 24: return {"SteamVR", "Frame Home"};
             case 29: return {"On", "Off"};
+            case 30: return {"Look", "Click + look", "Click", "Off"};
             case 25: return {"Battery", "Balanced", "High", "Ultra"};
             case 26: return {"Normal", "Sharp", "Sharpest"};
             case 27: return {"Off", "On"};
@@ -2383,6 +2386,7 @@ struct Panel {
             case 22: return perf.eyeHeight;
             case 23: return perf.worldWindows ? 0 : 1;
             case 29: return perf.hideWindows ? 0 : 1;
+            case 30: return perf.gameControls;
             case 24: return perf.appWindows;
             case 25: return perf.presetOf();               // (-1: their own mix, none lit)
             case 26: return perf.textureDetail;
@@ -2416,6 +2420,7 @@ struct Panel {
             case 22: perf.eyeHeight = opt; break;
             case 23: perf.worldWindows = opt == 0 ? 1 : 0; break;
             case 29: perf.hideWindows = opt == 0 ? 1 : 0; break;
+            case 30: perf.gameControls = opt; break;
             case 24: perf.appWindows = opt; break;
             case 25: perf.applyPreset(opt); break;
             case 26: perf.textureDetail = opt; break;
@@ -2556,9 +2561,9 @@ struct Panel {
         float y = 12;
         switch (settingsCat) {
             case 0: {
-                y = settingsGroup("Moving around", "Applies right away", {5, 6, 7, 8, 9}, y);
+                y = settingsGroup("Moving around", "Applies right away", {5, 6, 7, 8, 9, 30}, y);
                 y += kGapLabel;
-                const std::vector<std::string> note = small.wrap("Click both sticks in at once to lock movement (to use menus and windows without moving), and again to unlock it. One buzz: locked. Two: unlocked.", kCXR - kCX - 8);
+                const std::vector<std::string> note = small.wrap("Game controls: how the sticks switch between a 2D game and walking you. With Click + look or Click, click both sticks in at once while looking at the front of the game to play it; a buzz says it switched.", kCXR - kCX - 8);
                 for (const auto& l : note) { small.draw(cv, kCX + 4, kTop + y - sc[1].pos, l, kFaint); y += 26; }
                 break;
             }
@@ -4557,6 +4562,9 @@ int runPanel(bool spatialPreview) {
     vr::EVRInitError ierr = vr::VRInitError_None;
     vr::VR_Init(&ierr, vr::VRApplication_Overlay);
     if (ierr != vr::VRInitError_None) { LOG("VR_Init: %s", vr::VR_GetVRInitErrorAsEnglishDescription(ierr)); return 1; }
+#ifdef __linux__
+    calm::start([](int n) { LOG("Steam background work: %d thread(s) moved behind VR", n); });
+#endif
     vr::VROverlayHandle_t ov = vr::k_ulOverlayHandleInvalid, icon = vr::k_ulOverlayHandleInvalid;
     SpatialShell spatial;
     Panel panel;

@@ -1655,9 +1655,16 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
     // Walls hiding windows (perf.hideWindows): the windows the dashboard last said are out, as mask quads, and how many
     // frames have been drawn with the mask (the layer is told only once the frames it may show all carry it).
     std::string maskWindowsRaw;
-    std::vector<GuideVertex> maskQuads;
+    std::vector<GuideVertex> maskQuads, maskCut;
     std::vector<appspots::WindowPlace> maskWindows;
     std::chrono::steady_clock::time_point nextMaskPoll{};
+    // A game's theater screen up (the dashboard says, framehome.theater): the home dims as SteamVR dims Aurora, by its
+    // theater brightness setting (envBrightnessTheater, -1.1..1). Read ten times a second, eased in and out.
+    std::chrono::steady_clock::time_point nextTheaterPoll{};
+    float theaterWant = 0, theaterDim = 0;
+    // A 2D game holding the controllers (its window clicked into; the dashboard says, framehome.gamefocus): the sticks
+    // are the game's then and don't walk you. Clicking away from its window gives them back.
+    bool gameHasControls = false;
     int maskFrames = 0;
     auto dropScene = [&] {   // the home shown, gone (none chosen, or the chosen one failed): nothing of it left
         if (!scene) return;
@@ -1881,6 +1888,10 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
     int frameStride = 1;                             // system mode: compositor samples per frame (2: half rate)
     auto movingUntil = std::chrono::steady_clock::time_point{};   // half rate: drawn at full rate until then (moving)
     bool moveFull = false;                           // ...and frames fit in a refresh (decided as the moving starts)
+    // Your head's own movement (walking about the room, leaning, getting up: the tracking, not the sticks), for the
+    // same: the layer carries a skipped frame on by your head's turn, never by a step, so any step draws every frame.
+    float headWas[3] = {0, 0, 0};
+    bool headWasSet = false;
     envshare::Motion motion;                         // this frame's, for the layer (env_share.h)
     const float vsyncToPhotons = vr::VRSystem()->GetFloatTrackedDeviceProperty(vr::k_unTrackedDeviceIndex_Hmd, vr::Prop_SecondsFromVsyncToPhotons_Float);
     if (system) LOG("display: %.0f Hz, %.1f ms from vsync to photons", hz, vsyncToPhotons * 1000);
@@ -1908,11 +1919,13 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
     floating::Windows floatingWindows;               // apps' windows as panels in the home's world (floating_windows.h)
     WorldAnchor worldAnchor;
     bool triggerWas[2] = {false, false}, triggerClicked[2] = {false, false}, triggerReleased[2] = {false, false};
-    // Both sticks clicked at once: the world's movement locked (the sticks walk and turn no more, for scrolling and
-    // using menus and windows), and the same again unlocks it. A buzz in both hands says which: one short (locked),
-    // two (unlocked). Unlocked again whenever Frame Home starts.
-    bool movementLocked = false, bothSticksWas = false;
-    std::chrono::steady_clock::time_point unlockBuzzAt{};
+    // Both sticks clicked at once: whatever you're looking at gets the controllers. A window (a game's theater screen, or
+    // one out in the world) takes them, and its game has the sticks; looking at nothing, or at the window that already
+    // has them, gives them back to walking. Frame Home asks, the dashboard does it (framehome.focus: it knows the
+    // windows); one short buzz in both hands only if it did something (framehome.focusdone).
+    bool bothSticksWas = false;
+    uint32_t focusAsks = 0;
+    std::string focusAsked;   // the last ask, until the dashboard answers it
     bool gripWas[2] = {false, false}, gripPressed[2] = {false, false}, gripReleased[2] = {false, false};
     auto lastWindowsUpdate = std::chrono::steady_clock::now();
     if (system) {
@@ -1946,19 +1959,19 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             }
         }
         if (!running) break;
-        {   // Both sticks clicked in (the moment the second goes down): movement locked or unlocked.
+        {   // Both sticks clicked in (the moment the second goes down): focus on what you're looking at.
             const bool both = loco.stickClickHeld(0) && loco.stickClickHeld(1);
-            if (both && !bothSticksWas) {
-                movementLocked = !movementLocked;
-                LOG("movement %s (both sticks clicked)", movementLocked ? "locked" : "unlocked");
-                if (movementLocked) loco.buzz(-1, 0.12f, 0.6f);
-                else { loco.buzz(-1, 0.05f, 0.6f); unlockBuzzAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(140); }
+            const bool known = loco.stickClickKnown(0) && loco.stickClickKnown(1);   // (unknown: the state held as it was)
+            if (known && both && !bothSticksWas && perf.gameControls != 3 && vr::VRSettings()) {   // (Off: nothing to switch)
+                char nonce[32];
+                std::snprintf(nonce, sizeof nonce, "%u-%lld", ++focusAsks,
+                              static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000000));
+                vr::EVRSettingsError err = vr::VRSettingsError_None;
+                vr::VRSettings()->SetString("framehome", "focus", nonce, &err);
+                focusAsked = nonce;   // (the buzz comes when the dashboard says it did something: framehome.focusdone)
+                LOG("both sticks clicked: focus on what you're looking at");
             }
-            bothSticksWas = both;
-            if (unlockBuzzAt != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= unlockBuzzAt) {
-                unlockBuzzAt = {};
-                loco.buzz(-1, 0.05f, 0.6f);                // (unlocked: two short buzzes)
-            }
+            if (known) bothSticksWas = both;
         }
         if (system) {
             const uint32_t app = gamescopeFocus.game();
@@ -2026,6 +2039,21 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             }
         }
         dashboard = vr::VROverlay() && vr::VROverlay()->IsDashboardVisible();
+        {   // told to the dashboard (framehome.dashopen): looking away from a game lets go of it only with the menu closed;
+            // and how the sticks switch between a game and walking (framehome.gamecontrols: Settings > Game controls)
+            static int dashTold = -1, controlsTold = -1;
+            if (perf.gameControls != controlsTold && vr::VRSettings()) {
+                controlsTold = perf.gameControls;
+                const char mode[2] = {static_cast<char>('0' + perf.gameControls), 0};
+                vr::EVRSettingsError err = vr::VRSettingsError_None;
+                vr::VRSettings()->SetString("framehome", "gamecontrols", mode, &err);
+            }
+            if (int(dashboard) != dashTold && vr::VRSettings()) {
+                dashTold = int(dashboard);
+                vr::EVRSettingsError err = vr::VRSettingsError_None;
+                vr::VRSettings()->SetString("framehome", "dashopen", dashboard ? "1" : "0", &err);
+            }
+        }
         if (!system) {   // a scene app (a PC): SteamVR's compositor fades the view, and `fade` follows it over the same 0.3 s
             fadeStep(fade, fadeTarget);
             if (fadeTarget != sceneFadeSent) {
@@ -2433,8 +2461,7 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             // The sticks always walk: also with an app's window clicked into, and while carrying one (the left stick
             // walks you with it; the right one pushes, pulls and sizes it: Locomotion::takeRightStick).
             for (int h = 0; h < 2; ++h) triggerWas[h] = loco.triggerHeld(h);
-            const bool gameHasControls = false;
-            loco.setControllerInputEnabled(!dashboard && !movementLocked && !gameHasControls && !shellLink.captured() && !waitingForHomeFrame &&
+            loco.setControllerInputEnabled(!dashboard && !gameHasControls && !shellLink.captured() && !waitingForHomeFrame &&
                                            sceneState == vr::EVRSceneApplicationState_None &&
                                            vr::VRSystem()->IsInputAvailable());
             // A game loading (launched, or connected and waiting to be shown): the home is what's on screen meanwhile,
@@ -2506,13 +2533,12 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             frameStride = halfAsked && !moveFull ? 2 : 1;
             pacer.stride = frameStride;
             if (idle && !layer && !loadingIn) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // (a 2D game open changes nothing here either: still a frame a second while nobody looks. Without one the
+            // layer went back to Aurora after 5 s, the compositor then never sampled the home again, so it stayed idle
+            // and Aurora stayed for as long as the game was open)
             else if (idle && !loadingIn)
-                for (int i = 0; i < 20 && env.sinceSampled() > 1.0 && running && !gamescopeFocus.game(); ++i)
+                for (int i = 0; i < 20 && env.sinceSampled() > 1.0 && running; ++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            if (idle && gamescopeFocus.game()) {   // (nobody sees the home: wait a little, never spin a core beside the game)
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                continue;
-            }
             // One frame per compositor frame, timed to be finished just before the compositor samples it (see
             // SystemPacer): the frame is made (CPU, then GPU) and published the moment the GPU is done.
             pacer.period = 1.0 / hz;
@@ -2536,7 +2562,7 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, predict, poses, vr::k_unMaxTrackedDeviceCount);
             r.exportSlot = env.beginFrame();
         } else {
-            loco.setControllerInputEnabled(!dashboard && !movementLocked && vr::VRSystem()->IsInputAvailable());
+            loco.setControllerInputEnabled(!dashboard && vr::VRSystem()->IsInputAvailable());
             poses[vr::k_unTrackedDeviceIndex_Hmd] = {};
             vr::VRCompositor()->WaitGetPoses(poses, vr::k_unMaxTrackedDeviceCount, nullptr, 0);
             frameStartNs = envshare::nowNs();
@@ -2598,8 +2624,18 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
                     motion.velocity[k] = (rig.m[k * 4] * dw[0] + rig.m[k * 4 + 1] * dw[1] + rig.m[k * 4 + 2] * dw[2]) / dtm;
                 motion.depth = loco.viewDepth(head.m);
             }
-            // Moving (half rate: every frame drawn meanwhile, and 0.3 s after, so stopping isn't a step back down)
-            if ((moved < 0.3f && moved / dtm > 0.02f) || motion.yawRate != 0 || loco.sliding() || loco.blinkLevel() < 1) {
+            // Moving (half rate: every frame drawn meanwhile, and 0.3 s after, so stopping isn't a step back down):
+            // the rig (sticks, dashes, blinks) or your head stepping in the room (over 8 cm/s; a still head's tracking
+            // wobbles well under that)
+            float headSpeed = 0;
+            if (headWasSet) {
+                const float hx = head.m[12] - headWas[0], hy = head.m[13] - headWas[1], hz2 = head.m[14] - headWas[2];
+                headSpeed = std::sqrt(hx * hx + hy * hy + hz2 * hz2) / dtm;
+            }
+            headWas[0] = head.m[12]; headWas[1] = head.m[13]; headWas[2] = head.m[14];
+            headWasSet = true;
+            if ((moved < 0.3f && moved / dtm > 0.02f) || (headSpeed > 0.08f && headSpeed < 20.0f) || motion.yawRate != 0 ||
+                loco.sliding() || loco.blinkLevel() < 1) {
                 if (now >= movingUntil) moveFull = pacer.leadMs() < 1000.0 / hz * 0.9;   // frames fit in a refresh
                 movingUntil = now + std::chrono::milliseconds(300);
             }
@@ -2746,10 +2782,43 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             }
             if (scene) appspots::draw(guideVerts, g_appSpots, spotsShown, spotLit, 0.5f - 0.5f * std::cos(spotPulse * 6.2831853f), spotRect, spotClock);
             r.setGuide(guideVerts);
-            // Walls hiding windows: the windows' places read four times a second; the quads rebuilt when they move
+            if (system && frameNow >= nextTheaterPoll) {
+                nextTheaterPoll = frameNow + std::chrono::milliseconds(50);
+                theaterWant = 0;
+                if (vr::IVRSettings* vs = vr::VRSettings()) {
+                    char b[16] = {};
+                    vr::EVRSettingsError err = vr::VRSettingsError_None;
+                    vs->GetString("framehome", "theater", b, sizeof b, &err);
+                    const bool theater = err == vr::VRSettingsError_None && b[0] == '1';
+                    char g[8] = {};
+                    vs->GetString("framehome", "gamefocus", g, sizeof g, &err);
+                    const bool gameFocus = err == vr::VRSettingsError_None && g[0] == '1';
+                    if (!focusAsked.empty()) {   // the dashboard's answer to the sticks' click: a buzz if it did something
+                        char done[48] = {};
+                        vs->GetString("framehome", "focusdone", done, sizeof done, &err);
+                        const std::string d = err == vr::VRSettingsError_None ? done : "";
+                        if (d.size() == focusAsked.size() + 2 && d.compare(0, focusAsked.size(), focusAsked) == 0) {
+                            if (d.back() == '1') loco.buzz(-1, 0.06f, 0.6f);
+                            else LOG("both sticks: nothing to focus or let go of (no buzz)");
+                            focusAsked.clear();
+                        }
+                    }
+                    if (gameFocus != gameHasControls) LOG("controllers: %s", gameFocus ? "the game has them (sticks don't walk)" : "back to walking");
+                    gameHasControls = gameFocus && perf.gameControls != 3;   // (Off: the sticks always walk)
+                    if (theater) {
+                        float bright = vs->GetFloat(vr::k_pch_SteamVR_Section, "envBrightnessTheater", &err);
+                        if (err != vr::VRSettingsError_None || !std::isfinite(bright)) bright = 0;
+                        theaterWant = std::clamp(0.4f * (1.0f - std::clamp(bright, -1.1f, 1.0f)), 0.0f, 0.9f);
+                    }
+                }
+            }
+            theaterDim += (theaterWant - theaterDim) * std::min(1.0f, frameDt * 3.0f);   // (about half a second)
+            if (std::fabs(theaterWant - theaterDim) < 0.002f) theaterDim = theaterWant;
+            r.setDim(theaterDim);
+            // Walls hiding windows: the windows' places read ten times a second; the quads rebuilt when they move
             const bool masking = system && scene && perf.hideWindows && perf.worldWindows && r.windowMaskAvailable();   // (windows in the home's space only)
             if (masking && frameNow >= nextMaskPoll) {
-                nextMaskPoll = frameNow + std::chrono::milliseconds(250);
+                nextMaskPoll = frameNow + std::chrono::milliseconds(100);
                 const std::string raw = appspots::Link::windows();
                 if (raw != maskWindowsRaw) {
                     maskWindowsRaw = raw;
@@ -2757,8 +2826,8 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
                 }
             }
             if (!masking) { maskWindowsRaw.clear(); maskWindows.clear(); }
-            appspots::windowMask(maskWindows, &headWorld.m[12], maskQuads);   // (each frame: which side you're on)
-            r.setWindowMask(maskQuads, masking);
+            appspots::windowMask(maskWindows, &headWorld.m[12], maskQuads, maskCut);   // (each frame: which side you're on)
+            r.setWindowMask(maskQuads, maskCut, masking);
             maskFrames = masking ? std::min(maskFrames + 1, 1000) : 0;
             if (env.state()) {
                 const uint32_t want = maskFrames > static_cast<int>(envshare::kSlots) + 1 ? 1u : 0u;   // (every slot drawn with it)

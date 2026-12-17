@@ -163,15 +163,27 @@ inline void parseWindows(const std::string& json, std::vector<WindowPlace>& out)
 
 // The windows' mask (Settings > Walls hide windows) for your head where it is now: each window seen from the front a
 // quad its size, 2 cm toward you (so a window hung on a wall, 1 cm out from it, isn't hidden by that wall), alpha 1
-// where the home is in front of it. (From behind there's nothing to hide: SteamVR draws windows one-sided.)
-inline void windowMask(const std::vector<WindowPlace>& wins, const float head[3], std::vector<GuideVertex>& out) {
-    out.clear();
+// where the home is in front of it, a little past its edges. (From behind there's nothing to hide: SteamVR draws windows one-sided.)
+// cut: each window seen from the front exactly its size, just in front of it: where one is in front of the home the mask is
+// cleared again, so one window's hidden margin never covers another window in front of the wall.
+inline void windowMask(const std::vector<WindowPlace>& wins, const float head[3], std::vector<GuideVertex>& out, std::vector<GuideVertex>& cut) {
+    out.clear(); cut.clear();
     const guide::P H{head[0], head[1], head[2]};
     for (const WindowPlace& w : wins) {
         if (guide::dot(H - w.m, w.n) < 0) continue;
+        // Past the picture on every side: its frame and rounded edge, and the margin a frame of the home made a moment
+        // before (carried on to now, roughly, as you walk) can be off by; below, the window's bar too.
+        const float hw = std::sqrt(guide::dot(w.r, w.r)), hh = std::sqrt(guide::dot(w.u, w.u));
+        if (hw < 1e-4f || hh < 1e-4f) continue;
+        const guide::P x = w.r * (1 / hw), y = w.u * (1 / hh);
+        constexpr float kSide = 0.05f, kTop = 0.05f, kBottom = 0.16f;
         const guide::P m = w.m + w.n * 0.02f;
+        const guide::P l = x * -(hw + kSide), rr = x * (hw + kSide), b = y * -(hh + kBottom), t = y * (hh + kTop);
         const guide::C on{0, 0, 0, 1};
-        guide::quad(out, m - w.r - w.u, on, m + w.r - w.u, on, m + w.r + w.u, on, m - w.r + w.u, on);
+        guide::quad(out, m + l + b, on, m + rr + b, on, m + rr + t, on, m + l + t, on);
+        const guide::P mc = w.m + w.n * 0.005f;
+        const guide::C off{0, 0, 0, 0};
+        guide::quad(cut, mc - w.r - w.u, off, mc + w.r - w.u, off, mc + w.r + w.u, off, mc - w.r + w.u, off);
     }
 }
 

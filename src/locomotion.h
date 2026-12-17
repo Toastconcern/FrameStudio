@@ -98,7 +98,7 @@ public:
     "/actions/main/in/left_aim": "Left hand", "/actions/main/in/right_aim": "Teleport aim",
     "/actions/main/in/left_trigger": "Sit: left hand", "/actions/main/in/right_trigger": "Sit: right hand",
     "/actions/main/in/left_grip": "Grab a window: left hand", "/actions/main/in/right_grip": "Grab a window: right hand",
-    "/actions/main/in/left_stick_click": "Lock movement: click both sticks", "/actions/main/in/right_stick_click": "Lock movement: click both sticks",
+    "/actions/main/in/left_stick_click": "Focus what you look at: click both sticks", "/actions/main/in/right_stick_click": "Focus what you look at: click both sticks",
     "/actions/main/out/haptic": "Movement locked or unlocked", "/actions/main/in/gaze": "Where you look" } ]
 })";
         vr::IVRInput* in = vr::VRInput();
@@ -205,6 +205,9 @@ public:
     bool triggerHeld(int hand) const { return hand >= 0 && hand < 2 && rawTrigger_[hand]; }
     bool gripHeld(int hand) const { return hand >= 0 && hand < 2 && rawGrip_[hand]; }
     bool stickClickHeld(int hand) const { return hand >= 0 && hand < 2 && rawStickClick_[hand]; }
+    // whether SteamVR gave the stick's click at all this frame (not while a window or menu has the controllers): a click
+    // held through that gap isn't a new click when they come back
+    bool stickClickKnown(int hand) const { return hand >= 0 && hand < 2 && rawStickClickKnown_[hand]; }
     // A short buzz in a hand (or both: -1): movement locked or unlocked.
     void buzz(int hand, float seconds, float amplitude) {
         if (!haptic_ || !vr::VRInput()) return;
@@ -348,9 +351,10 @@ public:
                                   input->GetDigitalActionData(grip_[h], &button, sizeof button, handSource_[h]) == vr::VRInputError_None &&
                                   button.bActive && button.bState;
                     button = {};
-                    rawStickClick_[h] = inputRead && stickClick_[h] && handSource_[h] != vr::k_ulInvalidInputValueHandle &&
-                                        input->GetDigitalActionData(stickClick_[h], &button, sizeof button, handSource_[h]) == vr::VRInputError_None &&
-                                        button.bActive && button.bState;
+                    rawStickClickKnown_[h] = inputRead && stickClick_[h] && handSource_[h] != vr::k_ulInvalidInputValueHandle &&
+                                             input->GetDigitalActionData(stickClick_[h], &button, sizeof button, handSource_[h]) == vr::VRInputError_None &&
+                                             button.bActive;
+                    rawStickClick_[h] = rawStickClickKnown_[h] && button.bState;
                 }
                 {   // the right stick as it is: a window held is pushed, pulled and sized with it
                     vr::InputAnalogActionData_t stick = {};
@@ -495,13 +499,24 @@ public:
             }
         }
         // Seat markers: the seats right by you (fading in from 1.2 m to 2 m away), and one you point or aim at from
-        // anywhere; never the one you're in.
+        // anywhere; never the one you're in. Staying put among them, they've been seen: after 10 s they fade slowly
+        // away (3 s) and stay away until you move about again (half a metre from where you settled, or a jump).
+        {
+            const float mx = head[0] - markerIdleAt_[0], mz = head[2] - markerIdleAt_[1];
+            if (!markerIdleSet_ || mx * mx + mz * mz > 0.5f * 0.5f || slideT_ >= 0 || blinkT_ >= 0) {
+                markerIdleAt_[0] = head[0]; markerIdleAt_[1] = head[2];
+                markerIdleSet_ = true;
+                markerIdle_ = 0;
+            } else markerIdle_ += dt;
+            const float want = markerIdle_ < kMarkerLinger ? 1.0f : 0.0f;
+            markerShown_ += std::clamp(want - markerShown_, -dt / 3.0f, dt / 0.4f);   // out slowly, back quickly
+        }
         for (size_t i = 0; i < world_.seats.size(); ++i) {
             const WorldPoint& st = world_.seats[i];
             if (static_cast<int>(i) == seated_) continue;
             const float dx = st.pos[0] - head[0], dz = st.pos[2] - head[2], dist = std::hypot(dx, dz);
             const bool hot = pointed_[0] == static_cast<int>(i) || pointed_[1] == static_cast<int>(i) || (aiming_ && valid_ && seat_ == static_cast<int>(i));
-            const float near = std::clamp((kMarkerReach - dist) / (kMarkerReach - 1.2f), 0.0f, 1.0f);
+            const float near = std::clamp((kMarkerReach - dist) / (kMarkerReach - 1.2f), 0.0f, 1.0f) * markerShown_;
             if (!hot && near <= 0) continue;
             guide_.seats.push_back({{st.pos[0], st.pos[1], st.pos[2]}, st.yaw, hot, near});
         }
@@ -874,6 +889,7 @@ private:
     vr::VRActionHandle_t trigger_[2] = {0, 0};           // 0 right, 1 left
     bool rawTrigger_[2] = {false, false}, rawGrip_[2] = {false, false}, rightStickTaken_ = false;
     bool rawStickClick_[2] = {false, false};
+    bool rawStickClickKnown_[2] = {false, false};
     vr::VRActionHandle_t stickClick_[2] = {vr::k_ulInvalidActionHandle, vr::k_ulInvalidActionHandle};
     vr::VRActionHandle_t haptic_ = vr::k_ulInvalidActionHandle;
     vr::VRActionHandle_t grip_[2] = {0, 0};              // 0 right, 1 left
@@ -888,7 +904,10 @@ private:
     float lastHead_[2] = {0, 0};
     // Seats: a ball of kSeatRadius over each seat point is what the arc and pointing hands hit (and the chair's own
     // surfaces within kSeatOwn of it); markers show within kMarkerReach, pointing reaches kPointReach.
-    static constexpr float kSeatRadius = 0.35f, kSeatOwn = 0.65f, kSeatLift = 0.1f, kMarkerReach = 2.0f, kPointReach = 10.0f;   // markers: only seats right by you
+    static constexpr float kSeatRadius = 0.35f, kSeatOwn = 0.65f, kSeatLift = 0.1f, kMarkerReach = 2.0f, kPointReach = 10.0f;
+    static constexpr float kMarkerLinger = 10.0f;   // seconds standing among seats before their markers fade
+    float markerIdle_ = 0, markerShown_ = 1, markerIdleAt_[2] = {0, 0};
+    bool markerIdleSet_ = false;   // markers: only seats right by you
     HomeWorld world_;
     WorldRuntime runtime_;
     float rigX_ = 0, rigZ_ = 0, rigYaw_ = 0, floorY_ = 0, targetFloor_ = 0;

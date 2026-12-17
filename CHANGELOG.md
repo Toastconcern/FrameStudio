@@ -4,6 +4,41 @@ Newest first. When this file changed since the last release, the next release's 
 and the notes post to the Discord's #releases channel: add a section at the top in the push you want announced.
 The version: VERSION (major.minor) and the commits since VERSION changed, so the commit that bumps VERSION is .0.
 
+## v0.2.10
+
+### Frame Home
+- Floating windows stay where you put them in your home: they're fixed in the world, not to you, and come along
+  when you walk, turn or teleport. Layouts remember every window. Windows can be made up to 6× bigger.
+- App spots: bring a window near a spot and it glides onto it, turned and sized to fit.
+- A game's theater screen hangs in the home: it doesn't follow you or lag behind, keeps its curve, and the home dims
+  around it as SteamVR's own does (by SteamVR's theater brightness setting).
+- Settings › Moving around › **Game controls**: how the sticks switch between a 2D game and walking you.
+  - Look (the default): look at the game's screen to play it, look away to walk.
+  - Click + look: click both sticks in while looking at the game to play it; looking away walks.
+  - Click: click both sticks to play, and again to walk.
+  - Off: the sticks walk you and the game gets them too.
+- While a 2D game has the controllers, the sticks don't walk you, and the game gets nothing while you walk.
+- Click both sticks in at once to give the controllers to whatever window you're looking at (from the front, not its
+  back); looking at nothing gives them back to walking. One short buzz, only when it switched.
+- **Walls hide windows** (Settings, experimental, off by default): walls and furniture in front of a floating window
+  hide that part of it, as if it were really there.
+- The teleport arc is smoother, and its landing ring, the seat markers and the arrows are restyled. Seat markers are
+  smaller, and fade away after 10 s of standing among them.
+- Fixed: SteamVR's Aurora showed instead of your home while a 2D game was open, from a few seconds after you stood
+  still until SteamVR restarted.
+- Starting or restarting SteamVR shows black until your home is ready, never a flash of Aurora.
+- Fewer hitches while Steam downloads, installs or updates games: Steam's background work runs behind VR, and big
+  disk writes go out in smaller pieces.
+- Uninstall: open **Frame Home** in the app menu and choose Uninstall, run `Uninstall Frame Home.bat` on Windows, or
+  `manage.sh` on the headset. It asks whether to keep your environments.
+- The Environments panel can hand the view back to SteamVR's Aurora or Image Reprojection, and back to your home.
+- Fixed: Quiet Dome's right eye was distorted.
+- Fixed: black gaps in the floor and at the horizon on the Steam Frame.
+
+### Frame Studio
+- Installers: `setup.exe` on Windows, `setup.sh` on Linux and a `.dmg` on macOS, each with an uninstaller.
+- On Linux, Studio runs on Wayland as well as X11 (`FRAME_STUDIO_X11=1` forces X11).
+
 ## v0.2.3
 
 ### Frame Studio and Frame Home

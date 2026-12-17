@@ -241,6 +241,9 @@ std::atomic<int> g_traceDraws{0};                           // ~/frame-home/laye
 // (statTick: counts logged every 10 s)
 std::atomic<uint32_t> g_statHome{0}, g_statBackground{0}, g_statCamera{0}, g_statHidden{0}, g_statMask{0}, g_statMaskSkipped{0}, g_statSecondary{0};
 std::atomic<uint64_t> g_statNext{0};
+// Walls hiding windows on (windowMaskOn, read once a submit): only then is the compositor's per-draw state kept for it,
+// so with it off (the default) the descriptor, viewport and scissor hooks pass straight through.
+std::atomic<bool> g_maskWanted{false};
 std::atomic<bool> g_off{false};
 std::atomic<bool> g_useSteamVr{false};
 std::atomic<bool> g_startedOff{false};   // off as this compositor started: none of our pipelines exist
@@ -640,6 +643,12 @@ void importPending(DeviceData* d, VkQueue) {
 // Only Frame Home gone, or frozen for 5 s (hung), brings Aurora back.
 // (written by the socket thread, read by the compositor's: steady_clock ticks, atomic)
 std::atomic<std::chrono::steady_clock::rep> g_disconnectedAt{0};
+// Frame Home expected but not showing yet (the compositor just started, or Frame Home is restarting): Aurora's draws are
+// left out until then, for at most 15 s, so a SteamVR start or restart shows black, never a flash of Aurora (its theater
+// view too, a game's screen up from the start). Past 15 s without Frame Home, Aurora as usual.
+std::atomic<uint64_t> g_expectUntilNs{0};
+constexpr uint64_t kExpectNs = 15000000000ull;
+inline bool expectingHome() { return envshare::nowNs() < g_expectUntilNs.load(std::memory_order_relaxed); }
 int liveSlot() {   // (g_oursMutex held)
     if (g_off || g_useSteamVr || !g_ours.cur || !g_ours.state ||
         envshare::steamVrBackground(g_ours.state, g_ours.stateSize)) return -1;
@@ -798,8 +807,9 @@ void serve() {
         }
         g_disconnectedAt = std::chrono::steady_clock::now().time_since_epoch().count();
         g_connected = false;
+        g_expectUntilNs.store(envshare::nowNs() + kExpectNs, std::memory_order_relaxed);
         ::close(c);
-        logf("Frame Home disconnected: Aurora until it's back");
+        logf("Frame Home disconnected: black while it comes back (Aurora if it isn't back in 15 s)");
     }
 }
 
@@ -1005,7 +1015,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice d, VkPipeline p, const VkAll
 
 VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first,
                                                  uint32_t n, const VkDescriptorSet* sets, uint32_t nOff, const uint32_t* offs) {
-    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && first == 0 && n >= 1) {
+    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && first == 0 && n >= 1 && g_maskWanted.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> l(g_mutex);
         Set0Bind& b = g_cbState[cb].set0;
         // one set: all its dynamic offsets are set 0's. More: which are set 0's isn't known here, so none is kept.
@@ -1016,12 +1026,12 @@ VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineB
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* v) {
-    if (first == 0 && n >= 1) { std::lock_guard<std::mutex> l(g_mutex); CbState& c = g_cbState[cb]; c.viewport = v[0]; c.hasViewport = true; }
+    if (first == 0 && n >= 1 && g_maskWanted.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> l(g_mutex); CbState& c = g_cbState[cb]; c.viewport = v[0]; c.hasViewport = true; }
     dev(cb)->CmdSetViewport(cb, first, n, v);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D* r) {
-    if (first == 0 && n >= 1) { std::lock_guard<std::mutex> l(g_mutex); CbState& c = g_cbState[cb]; c.scissor = r[0]; c.hasScissor = true; }
+    if (first == 0 && n >= 1 && g_maskWanted.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> l(g_mutex); CbState& c = g_cbState[cb]; c.scissor = r[0]; c.hasScissor = true; }
     dev(cb)->CmdSetScissor(cb, first, n, r);
 }
 
@@ -1034,6 +1044,7 @@ bool windowMaskOn() {
 }
 
 void drawWindowMask(VkCommandBuffer cb) {
+    if (!g_maskWanted.load(std::memory_order_relaxed)) return;
     std::vector<MaskDraw> draws;
     CbState now;
     VkPipeline original = VK_NULL_HANDLE;
@@ -1047,7 +1058,7 @@ void drawWindowMask(VkCommandBuffer cb) {
         if (draws.empty()) return;
         original = g_bound[cb];
     }
-    if (!windowMaskOn()) { ++g_statMaskSkipped; return; }
+    if (!windowMaskOn()) { g_statMaskSkipped.fetch_add(1, std::memory_order_relaxed); return; }
     g_statMask += static_cast<uint32_t>(draws.size());
     DeviceData* dd = dev(cb);
     for (const MaskDraw& m : draws) {
@@ -1076,7 +1087,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoi
 // What to do with a draw: 0 as is, 1 replace with the twin (with `set`, of the kind `subsampled`), 2 skip. A twin
 // drawn holds the generation whose set it binds until the command buffer is re-begun, reset or freed (Gen::users).
 int drawAction(VkCommandBuffer cb, Twin& t, VkDescriptorSet& set, bool& subsampled, uint32_t& uboOffset) {
-    if (g_off || g_useSteamVr || !g_imported) return 0;
+    if (g_off || g_useSteamVr) return 0;
     VkPipeline p;
     bool skip;
     {
@@ -1090,9 +1101,10 @@ int drawAction(VkCommandBuffer cb, Twin& t, VkDescriptorSet& set, bool& subsampl
         skip = g_skip.count(p) != 0;
     }
     if (!t.plain.pipeline && !skip) return 0;
+    if (!g_imported) return expectingHome() ? 2 : 0;   // (an Aurora draw: left out while Frame Home is on its way)
     std::lock_guard<std::mutex> ol(g_oursMutex);
     const int slot = frameSlot();
-    if (slot < 0 || !g_ours.cur) return 0;
+    if (slot < 0 || !g_ours.cur) return expectingHome() && !cameraRecent() ? 2 : 0;
     // Passthrough on: the compositor would blend the home half over the cameras. Step aside for the real view.
     if (cameraRecent()) return 2;
     if (!t.plain.pipeline) return 2;
@@ -1127,7 +1139,7 @@ void drawTwin(VkCommandBuffer cb, const Twin& t, VkDescriptorSet set, bool subsa
     dd->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, k.layout, 1, 1, &set, 1, &uboOffset);
     if (k.background) dd->CmdDraw(cb, kBackgroundVertices, 1, 0, 0);
     else draw();
-    {   // each eye's state as the home was drawn with it, kept for the windows' mask at the subpass's end (drawWindowMask)
+    if (k.mask && g_maskWanted.load(std::memory_order_relaxed)) {   // each eye's state as the home was drawn with it, for the windows' mask at the subpass's end (drawWindowMask)
         std::lock_guard<std::mutex> l(g_mutex);
         const TwinPipeline& mk = k;
         const CbState& c = g_cbState[cb];
@@ -1160,9 +1172,9 @@ void statTick() {
 }
 
 void traceDraw(VkCommandBuffer cb, const char* kind, uint32_t n, int action) {
-    if (action == 1 || action == 3) ++g_statHome;
-    if (action == 3) ++g_statBackground;
-    if (action == 2) ++g_statHidden;
+    if (action == 1 || action == 3) g_statHome.fetch_add(1, std::memory_order_relaxed);
+    if (action == 3) g_statBackground.fetch_add(1, std::memory_order_relaxed);
+    if (action == 2) g_statHidden.fetch_add(1, std::memory_order_relaxed);
     if (g_traceDraws.load() <= 0) return;
     --g_traceDraws;
     std::string name;
@@ -1236,9 +1248,9 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cb, uint32_t n, uint32
     bool subsampled = false;
     uint32_t off = 0;
     int act = drawAction(cb, t, set, subsampled, off);
-    if (act == 0 && g_starsIndices && n == g_starsIndices && g_imported) {   // the stars, while the home shows
-        std::lock_guard<std::mutex> ol(g_oursMutex);
-        if (liveSlot() >= 0 && !cameraRecent()) act = 2;
+    if (act == 0 && g_starsIndices && n == g_starsIndices && !g_off && !g_useSteamVr) {   // the stars, while the home shows
+        std::lock_guard<std::mutex> ol(g_oursMutex);   // (or while it's on its way)
+        if (!cameraRecent() && ((g_imported && liveSlot() >= 0) || expectingHome())) act = 2;
     }
     traceDraw(cb, "drawIndexed", n, act == 1 && (subsampled ? t.subsampled : t.plain).background ? 3 : act);
     switch (act) {
@@ -1251,6 +1263,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cb, uint32_t n, uint32
 std::chrono::steady_clock::time_point g_lastOffCheck;
 
 void onSubmit(VkQueue q) {
+    g_maskWanted.store(windowMaskOn(), std::memory_order_relaxed);   // (once a submit, for the next frame's recording)
     DeviceData* dd = dev(q);
     if (!dd) return;
     const auto now = std::chrono::steady_clock::now();
@@ -1502,7 +1515,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* ci, co
         g_instances[key(*out)] = id;
     }
     // Physical devices share the instance's dispatch key: remember which instance data they belong to.
-    if (isCompositor()) logf("vrcompositor instance created (layer active, pid %d)", static_cast<int>(::getpid()));
+    if (isCompositor()) {
+        g_expectUntilNs.store(envshare::nowNs() + kExpectNs, std::memory_order_relaxed);
+        logf("vrcompositor instance created (layer active, pid %d)", static_cast<int>(::getpid()));
+    }
     return r;
 }
 

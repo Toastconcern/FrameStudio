@@ -139,6 +139,8 @@ public:
     // A colour laid over the whole view (time of day: a night's dark blue, a sunset's orange): rgb, and how much of it
     // (0 none .. 0.95). Drawn last, in front of everything, as a sheet just past the near plane.
     void setScreenTint(const float rgba[4]) { for (int i = 0; i < 4; ++i) screenTint_[i] = rgba[i]; }
+    // The home darkened by `amount` (0..1) over everything else (a game's theater screen up: the room dims as SteamVR's does).
+    void setDim(float amount) { dim_ = amount; }
     //    xray: how many of its first vertices also show faintly where the home is in front (the rest only where nothing is).
     void setStaticGuide(const std::vector<GuideVertex>& tris, size_t xray = static_cast<size_t>(-1));
     // System mode: frames recorded while the GPU finishes the one before (see render()). FH_NO_EARLY_RECORD=1: never.
@@ -148,7 +150,8 @@ public:
     // is in front of one of these quads (the windows, world space), 0 everywhere else; the compositor layer draws the home
     // again over the windows there. Off ({} and false): the alpha is left as the home made it. windowMaskAvailable():
     // the pipelines for it were built.
-    void setWindowMask(const std::vector<GuideVertex>& quads, bool on) { maskVerts_ = quads; maskOn_ = on; }
+    // cut: quads that clear the mask again where they're in front of the home (the windows themselves, exactly).
+    void setWindowMask(const std::vector<GuideVertex>& quads, const std::vector<GuideVertex>& cut, bool on) { maskVerts_ = quads; maskCut_ = cut; maskOn_ = on; }
     bool windowMaskAvailable() const { return guide_.mask != VK_NULL_HANDLE && guide_.maskClear != VK_NULL_HANDLE; }
     const std::string& meshProgram(size_t i) const { return programs_[meshes_[i].program].path; }
     // Gaussian splats (hsl_renderer_splat.cpp): the scene's splat objects (HslScene::splats) go to the GPU once its meshes
@@ -502,17 +505,18 @@ private:
     struct Guide {
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VkPipeline visible = VK_NULL_HANDLE, hidden = VK_NULL_HANDLE;
-        VkPipeline maskClear = VK_NULL_HANDLE, mask = VK_NULL_HANDLE;   // the windows' mask: alpha only (setWindowMask)
+        VkPipeline maskClear = VK_NULL_HANDLE, mask = VK_NULL_HANDLE, maskCut = VK_NULL_HANDLE;   // the windows' mask: alpha only (setWindowMask)
         Buffer vbo[2];                              // per command buffer: one is written while the other may be read
         Buffer maskVbo[2];
         Buffer staticVbo;                           // setStaticGuide's, in video memory
         uint32_t staticVertexCount = 0, staticXrayCount = 0;
     } guide_;
     std::vector<GuideVertex> guideVerts_;
-    std::vector<GuideVertex> maskVerts_, maskAll_;   // setWindowMask's quads; this frame's (the clearing sheet first)
+    std::vector<GuideVertex> maskVerts_, maskCut_, maskAll_;   // setWindowMask's quads; this frame's (the clearing sheet first)
     bool maskOn_ = false;
     std::vector<GuideVertex> guideTinted_;   // (drawGuide: the guide and the time-of-day tint, one buffer kept between frames)
     float screenTint_[4] = {0, 0, 0, 0};
+    float dim_ = 0;
     void createGuidePipelines();
     void destroyGuide();
     void drawGuide(const EyeView eyes[2]);

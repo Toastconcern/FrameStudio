@@ -2837,6 +2837,9 @@ void HslRenderer::createGuidePipelines() {
         ds.depthTestEnable = VK_TRUE;
         ds.depthCompareOp = VK_COMPARE_OP_LESS;
         if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pci, nullptr, &guide_.mask) != VK_SUCCESS) guide_.mask = VK_NULL_HANDLE;
+        // and cleared back to 0 by the windows themselves where they're in front of the home (one window's margin over another)
+        ds.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+        if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pci, nullptr, &guide_.maskCut) != VK_SUCCESS) guide_.maskCut = VK_NULL_HANDLE;
     }
     if (vs) vkDestroyShaderModule(device_, vs, nullptr);
     if (fs) vkDestroyShaderModule(device_, fs, nullptr);
@@ -2862,6 +2865,7 @@ void HslRenderer::destroyGuide() {
     destroy(guide_.staticVbo);
     if (guide_.maskClear) vkDestroyPipeline(device_, guide_.maskClear, nullptr);
     if (guide_.mask) vkDestroyPipeline(device_, guide_.mask, nullptr);
+    if (guide_.maskCut) vkDestroyPipeline(device_, guide_.maskCut, nullptr);
     if (guide_.visible) vkDestroyPipeline(device_, guide_.visible, nullptr);
     if (guide_.hidden) vkDestroyPipeline(device_, guide_.hidden, nullptr);
     if (guide_.layout) vkDestroyPipelineLayout(device_, guide_.layout, nullptr);
@@ -2884,21 +2888,26 @@ void HslRenderer::drawGuide(const EyeView eyes[2]) {
     // The time of day's tint: a sheet 8 cm in front of the eyes (past the 5 cm near plane), 2 m across, facing them.
     std::vector<GuideVertex>& withTint = guideTinted_;   // (no allocation a frame)
     const std::vector<GuideVertex>* verts = &guideVerts_;
-    if (screenTint_[3] > 0.002f) {
+    if (screenTint_[3] > 0.002f || dim_ > 0.002f) {
         const float* v = eyes[0].view.m;   // view-from-world, column-major: its rows are the eye's axes in the world
         const float right[3] = {v[0], v[4], v[8]}, up[3] = {v[1], v[5], v[9]}, back[3] = {v[2], v[6], v[10]};
         float c[3];
         for (int k = 0; k < 3; ++k) c[k] = (eyes[0].position[k] + eyes[1].position[k]) * 0.5f - back[k] * 0.08f;
-        auto corner = [&](float sx, float sy) {
-            GuideVertex g;
-            for (int k = 0; k < 3; ++k) g.pos[k] = c[k] + right[k] * sx + up[k] * sy;
-            for (int k = 0; k < 3; ++k) g.rgba[k] = screenTint_[k];
-            g.rgba[3] = std::min(screenTint_[3], 0.95f);
-            return g;
+        auto sheet = [&](const float rgb[3], float alpha) {
+            auto corner = [&](float sx, float sy) {
+                GuideVertex g;
+                for (int k = 0; k < 3; ++k) g.pos[k] = c[k] + right[k] * sx + up[k] * sy;
+                for (int k = 0; k < 3; ++k) g.rgba[k] = rgb[k];
+                g.rgba[3] = alpha;
+                return g;
+            };
+            const GuideVertex a = corner(-1, -1), b = corner(1, -1), cc = corner(1, 1), d = corner(-1, 1);
+            withTint.insert(withTint.end(), {a, b, cc, a, cc, d});
         };
         withTint.assign(guideVerts_.begin(), guideVerts_.end());
-        const GuideVertex a = corner(-1, -1), b = corner(1, -1), cc = corner(1, 1), d = corner(-1, 1);
-        withTint.insert(withTint.end(), {a, b, cc, a, cc, d});
+        if (screenTint_[3] > 0.002f) sheet(screenTint_, std::min(screenTint_[3], 0.95f));
+        static const float black[3] = {0, 0, 0};
+        if (dim_ > 0.002f) sheet(black, std::min(dim_, 0.95f));   // (after the tint: over it)
         verts = &withTint;
     }
     if (verts->empty()) return;
@@ -2941,6 +2950,7 @@ void HslRenderer::drawWindowMask(const EyeView eyes[2]) {
     const GuideVertex a = corner(-1, -1), b = corner(1, -1), cc = corner(1, 1), d = corner(-1, 1);
     maskAll_.assign({a, b, cc, a, cc, d});
     maskAll_.insert(maskAll_.end(), maskVerts_.begin(), maskVerts_.end());
+    if (guide_.maskCut) maskAll_.insert(maskAll_.end(), maskCut_.begin(), maskCut_.end());
     const VkDeviceSize bytes = maskAll_.size() * sizeof(GuideVertex);
     Buffer& vbo = guide_.maskVbo[cmdIndex_];
     if (vbo.size < bytes) {
@@ -2959,6 +2969,10 @@ void HslRenderer::drawWindowMask(const EyeView eyes[2]) {
     if (!maskVerts_.empty()) {
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, guide_.mask);
         vkCmdDraw(cmd_, static_cast<uint32_t>(maskVerts_.size()), 1, 6, 0);
+    }
+    if (guide_.maskCut && !maskCut_.empty()) {
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, guide_.maskCut);
+        vkCmdDraw(cmd_, static_cast<uint32_t>(maskCut_.size()), 1, 6 + static_cast<uint32_t>(maskVerts_.size()), 0);
     }
 }
 

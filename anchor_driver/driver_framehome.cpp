@@ -92,6 +92,36 @@ struct Glide {
 };
 Glide g_glide;
 
+// A test (framehome.wiggle "<nonce> <seconds> <metres>"): the anchor swayed side to side (raw x, 0.7 Hz) for that
+// long, so whether windows keep up with a moving world can be measured with nobody walking.
+struct Wiggle {
+    std::mutex m;
+    std::string lastText;
+    uint64_t until = 0, from = 0;
+    double amp = 0;
+    void ask(const std::string& text) {
+        std::lock_guard<std::mutex> l(m);
+        if (text == lastText) return;
+        lastText = text;
+        double secs = 0, a = 0; char nonce[64] = {};
+        if (std::sscanf(text.c_str(), "%63s %lf %lf", nonce, &secs, &a) != 3 || !(secs > 0 && secs <= 20) || !(std::fabs(a) <= 1)) return;
+        from = anchorlink::nowNs(); until = from + static_cast<uint64_t>(secs * 1e9); amp = a;
+        activeUntil.store(until);
+        VRDriverLog()->Log(("framehome: wiggle " + text).c_str());
+    }
+    std::atomic<uint64_t> activeUntil{0};   // (read every millisecond without the lock: 0 when no test runs)
+    bool on(uint64_t t) { const uint64_t u = activeUntil.load(std::memory_order_relaxed); return u && t < u; }
+    void apply(anchorlink::Pose& p) {
+        const uint64_t t = p.stampNs ? p.stampNs : anchorlink::nowNs();
+        std::lock_guard<std::mutex> l(m);
+        if (t < from || t >= until) return;
+        const double w = 2 * 3.14159265358979 * 0.7, x = (t - from) * 1e-9;
+        p.pos[0] += amp * std::sin(w * x);
+        p.vel[0] += amp * w * std::cos(w * x);
+    }
+};
+Wiggle g_wiggle;
+
 class Anchor : public ITrackedDeviceServerDriver {
 public:
     explicit Anchor(bool glide = false) : glide_(glide) {}
@@ -133,6 +163,12 @@ private:
                 if (now - lastPush > std::chrono::milliseconds(50) && !fresh) { last_.stampNs = 0; for (int i = 0; i < 3; ++i) last_.vel[i] = last_.angVel[i] = 0; }
                 if (fresh) lastPush = now;
                 VRServerDriverHost()->TrackedDevicePoseUpdated(id_, toDriver(glided(last_), true), sizeof(DriverPose_t));
+            } else if (g_wiggle.on(anchorlink::nowNs())) {   // (a test: every millisecond, swayed)
+                anchorlink::Pose w = last_;
+                if (!fresh && now - lastPush > std::chrono::milliseconds(50)) { w.stampNs = 0; for (int i = 0; i < 3; ++i) w.vel[i] = w.angVel[i] = 0; }
+                else if (fresh) lastPush = now;
+                g_wiggle.apply(w);
+                VRServerDriverHost()->TrackedDevicePoseUpdated(id_, toDriver(w, true), sizeof(DriverPose_t));
             } else if (fresh || now - lastPush > std::chrono::milliseconds(50)) {
                 if (!fresh) { last_.stampNs = 0; for (int i = 0; i < 3; ++i) last_.vel[i] = last_.angVel[i] = 0; }
                 VRServerDriverHost()->TrackedDevicePoseUpdated(id_, toDriver(last_, true), sizeof(DriverPose_t));
@@ -191,11 +227,21 @@ public:
         EVRSettingsError err = VRSettingsError_None;
         VRSettings()->GetString("framehome", "glide", b, sizeof b, &err);
         if (err == VRSettingsError_None && b[0]) g_glide.ask(b);
+        // the sway test (framehome.wiggle): looked for four times a second, not every frame
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextWiggleRead_) {
+            nextWiggleRead_ = now + std::chrono::milliseconds(250);
+            char w[128] = {};
+            err = VRSettingsError_None;
+            VRSettings()->GetString("framehome", "wiggle", w, sizeof w, &err);
+            if (err == VRSettingsError_None && w[0]) g_wiggle.ask(w);
+        }
     }
     bool ShouldBlockStandbyMode() override { return false; }
     void EnterStandby() override {}
     void LeaveStandby() override {}
 private:
+    std::chrono::steady_clock::time_point nextWiggleRead_{};
     Anchor anchor_;
     Anchor glide_{true};
 };

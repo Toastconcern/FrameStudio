@@ -58,6 +58,10 @@ struct PerfSettings {
     // Walls and furniture in front of SteamVR's floated windows hide them (the compositor layer draws the home over
     // them there): 0 off (windows always show in full), 1 on.
     int hideWindows = 0;
+    // Switching the sticks between a 2D game and walking: 0 Look (look at the game to play it, away to walk), 1 Click +
+    // look (both sticks clicked while looking at it to play, looking away to walk), 2 Click (both sticks clicked, each
+    // way), 3 Off (the sticks walk you and the game gets them too).
+    int gameControls = 0;
 
     static constexpr float kAutoMin = 0.7f, kAutoMax = 1.5f;
 
@@ -67,10 +71,10 @@ struct PerfSettings {
                       "{\"autoResolution\":%s,\"resolution\":%.2f,\"msaa\":%d,\"anisotropy\":%d,\"foveation\":%d,\"foveationLevel\":%d,"
                       "\"walk\":%d,\"teleport\":%d,\"turn\":%d,\"snapAngle\":%d,\"moveSpeed\":%.1f,\"vignette\":%d,\"seatMarkers\":%d,"
                       "\"volume\":%.2f,\"animations\":%d,\"menuRate\":%d,\"frameRate\":%d,\"tempLimit\":%d,"
-                      "\"eyeHeight\":%d,\"worldWindows\":%d,\"appWindows\":%d,\"textureDetail\":%d,\"sampleShading\":%d,\"gameVolume\":%.2f,\"hideWindows\":%d}\n",
+                      "\"eyeHeight\":%d,\"worldWindows\":%d,\"appWindows\":%d,\"textureDetail\":%d,\"sampleShading\":%d,\"gameVolume\":%.2f,\"hideWindows\":%d,\"gameControls\":%d}\n",
                       autoResolution ? "true" : "false", resolution, msaa, anisotropy, foveation, foveationLevel, walk, teleport, turn, snapAngle, moveSpeed,
                       vignette, seatMarkers, volume, animations, menuRate, frameRate, tempLimit, eyeHeight, worldWindows, appWindows,
-                      textureDetail, sampleShading, gameVolume, hideWindows);
+                      textureDetail, sampleShading, gameVolume, hideWindows, gameControls);
         return b;
     }
     bool fromJson(const std::string& j) {
@@ -105,6 +109,7 @@ struct PerfSettings {
             if (d.has("sampleShading")) sampleShading = static_cast<int>(d["sampleShading"].asFloat());
             if (d.has("gameVolume")) gameVolume = static_cast<float>(d["gameVolume"].asFloat());
             if (d.has("hideWindows")) hideWindows = static_cast<int>(d["hideWindows"].asFloat());
+            if (d.has("gameControls")) gameControls = static_cast<int>(d["gameControls"].asFloat());
         } catch (...) {
             return false;
         }
@@ -135,6 +140,7 @@ struct PerfSettings {
         worldWindows = std::clamp(worldWindows, 0, 1);
         appWindows = std::clamp(appWindows, 0, 1);
         hideWindows = std::clamp(hideWindows, 0, 1);
+        gameControls = std::clamp(gameControls, 0, 3);
         textureDetail = std::clamp(textureDetail, 0, 2);
         sampleShading = std::clamp(sampleShading, 0, 1);
         if (!std::isfinite(gameVolume)) gameVolume = 0.0f;
@@ -184,7 +190,7 @@ struct PerfSettings {
                vignette == o.vignette && seatMarkers == o.seatMarkers && std::abs(volume - o.volume) < 1e-3f && animations == o.animations &&
                menuRate == o.menuRate && frameRate == o.frameRate && tempLimit == o.tempLimit && eyeHeight == o.eyeHeight &&
                worldWindows == o.worldWindows && appWindows == o.appWindows && textureDetail == o.textureDetail &&
-               sampleShading == o.sampleShading && std::abs(gameVolume - o.gameVolume) < 1e-3f && hideWindows == o.hideWindows;
+               sampleShading == o.sampleShading && std::abs(gameVolume - o.gameVolume) < 1e-3f && hideWindows == o.hideWindows && gameControls == o.gameControls;
     }
 };
 

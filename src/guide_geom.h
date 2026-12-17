@@ -233,7 +233,7 @@ inline void buildGuide(const LocoGuide& g, const float eye[3], float t, std::vec
     if (!g.aiming || g.arc.size() < 6) return;
     std::vector<P> raw;
     for (size_t i = 0; i + 2 < g.arc.size(); i += 3) raw.push_back({g.arc[i], g.arc[i + 1], g.arc[i + 2]});
-    const std::vector<P> pts = resample(smoothCurve(raw), 0.012f);
+    const std::vector<P> pts = resample(smoothCurve(raw, 6), 0.016f);   // (smooth at any distance, ~300 points on a long arc)
     // Styled as the app spots' outlines: a clean white line, no glow, with soft pale-aqua glints running along it,
     // each fading into the white at both ends. Aimed nowhere: dim red and still.
     const C white{0.92f, 0.95f, 0.95f, 1}, glint{0.62f, 0.93f, 0.95f, 1};

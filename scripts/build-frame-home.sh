@@ -42,6 +42,14 @@ else
     BUILD_FLAGS="-DCMAKE_BUILD_TYPE=Release -DFRAME_TESTS=OFF"
 fi
 export CC CXX
+# On the headset itself (--local): the build never competes with VR. The lowest CPU priority, idle I/O, and two jobs at
+# a time (each compiler takes ~0.8 GB: eight at once beside a game filled the memory and stuttered the headset).
+JOBS=$(nproc 2>/dev/null || echo 4)
+if [ "$MODE" = local ]; then
+    renice -n 19 -p $$ >/dev/null 2>&1 || :
+    ionice -c 3 -p $$ >/dev/null 2>&1 || :
+    JOBS=${FRAME_HOME_BUILD_JOBS:-2}
+fi
 
 [ "$(uname -m)" = aarch64 ] || { echo "Frame Home requires an ARM64 runner" >&2; exit 1; }
 if [ "$MODE" = ci ] && [ "$(getconf GNU_LIBC_VERSION)" != "glibc 2.39" ]; then
@@ -63,9 +71,9 @@ else
     eval cmake -S '"$ROOT"' -B '"$BUILD"' -G Ninja $BUILD_FLAGS -DFRAME_HOME_PC=ON \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 fi
-cmake --build "$BUILD" --target frame-home frame-switcher fenv-tool --parallel
+cmake --build "$BUILD" --target frame-home frame-switcher fenv-tool --parallel "$JOBS"
 if [ "$DEBUG" = 1 ]; then
-    cmake --build "$BUILD" --target frame-tests --parallel
+    cmake --build "$BUILD" --target frame-tests --parallel "$JOBS"
     ctest --test-dir "$BUILD" --output-on-failure
 fi
 

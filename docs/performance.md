@@ -17,6 +17,11 @@ covers Frame Studio on your computer.
 | **Half frame rate** (optional) | Draws the environment every other display frame and turns it with your head in between, as Meta's home does. Each frame gets twice the GPU time. A last resort for very heavy homes. |
 | **Behind the Steam menu** (optional) | Half rate there leaves more GPU to the menu and its apps. The default is full rate. |
 
+Static geometry stays in GPU buffers while the home is loaded. Each new eye pose still needs a fresh view so depth
+and parallax stay correct when you turn or walk. Frame Home evaluates only the uploaded animated meshes in its
+animation pass, keeps a frozen skeleton's pose, and computes fallback normals only when a shader needs them and
+the mesh lacks authored normals. Lightmaps and reflection textures remain resident while the home is loaded.
+
 ## Checking performance
 
 ### In the headset

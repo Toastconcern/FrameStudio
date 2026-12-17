@@ -50,8 +50,9 @@ cp "$BUILD/frame-home" "$BUILD/frame-switcher" "$BUILD/fenv-tool" "$PAYLOAD/bin/
 compile_layer() {
     if [ "$MODE" = ci ]; then ccache "$CXX" "$@"; else "$CXX" "$@"; fi
 }
+glslc -mfmt=num "$ROOT/layer/env_background.vert" -o "$BUILD/env_background_spv.inc"
 compile_layer -O2 -shared -fPIC -std=c++17 -fvisibility=hidden \
-    -I"$ROOT/third_party/vulkan-headers/include" -I"$ROOT/src" \
+    -I"$ROOT/third_party/vulkan-headers/include" -I"$ROOT/src" -I"$BUILD" \
     "$ROOT/layer/frame_home_layer.cpp" -o "$PAYLOAD/layer/libframe_home_layer.so" -lpthread
 glslc "$ROOT/layer/env_ps.frag" -o "$PAYLOAD/layer/env_ps.spv"
 cp "$ROOT/frame/payload/install.sh" "$PAYLOAD/install.sh"

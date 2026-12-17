@@ -208,8 +208,21 @@ if(FRAME_TESTS)
     add_test(NAME spv_check COMMAND spv_check_test)
     set(FRAME_TEST_TARGETS loco_test clip_test spv_check_test)
     if(NOT WIN32)   # the Frame Home <-> compositor layer shared state (Linux: memfd, the layer itself)
-        add_executable(env_share_test tests_loco/env_share_test.cpp)
-        target_include_directories(env_share_test PRIVATE src "${TP}/vulkan-headers/include")
+        # This test includes the compositor layer directly, so it needs the embedded shader too.
+        find_program(FRAME_GLSLC glslc)
+        if(NOT FRAME_GLSLC)
+            message(FATAL_ERROR "glslc is required to build env_share_test")
+        endif()
+        set(ENV_SHARE_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/env_share_test_generated")
+        set(ENV_SHARE_SHADER "${ENV_SHARE_SHADER_DIR}/env_background_spv.inc")
+        add_custom_command(
+            OUTPUT "${ENV_SHARE_SHADER}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${ENV_SHARE_SHADER_DIR}"
+            COMMAND "${FRAME_GLSLC}" -mfmt=num "${CMAKE_CURRENT_SOURCE_DIR}/layer/env_background.vert" -o "${ENV_SHARE_SHADER}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/layer/env_background.vert"
+            VERBATIM)
+        add_executable(env_share_test tests_loco/env_share_test.cpp "${ENV_SHARE_SHADER}")
+        target_include_directories(env_share_test PRIVATE src "${TP}/openvr" "${TP}/qhe" "${TP}/vulkan-headers/include" "${ENV_SHARE_SHADER_DIR}")
         target_link_libraries(env_share_test PRIVATE pthread)
         add_test(NAME env_share_thread COMMAND env_share_test 2 thread)
         add_test(NAME env_share_process COMMAND env_share_test 2 process)

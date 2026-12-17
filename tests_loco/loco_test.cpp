@@ -41,6 +41,48 @@ int main() {
     eye(e);
     ck(loco.seated() == -1 && std::fabs(e[0] - 1.5f) < 0.02f && std::fabs(e[2] + 1) < 0.02f && std::fabs(e[1] - 1.70f) < 0.02f,
        "walking off steps you out half a metre in front of the seat, standing", e[0], e[1], e[2]);
+    {   // A stale HMD pose cannot be used to walk or turn, and fresh poses resume movement.
+        Locomotion tracked;
+        tracked.setWorld(w);
+        tracked.setOptions(1, 1, 1, 30, 2);
+        float before[16], after[16];
+        tracked.rig(before);
+        tracked.testInput(0, 1, 1, 0);
+        tracked.setPoseValid(false);
+        for (int i = 0; i < 30; ++i) tracked.update(1.0f / 90, head);
+        tracked.rig(after);
+        ck(std::equal(before, before + 16, after), "movement holds while HMD tracking is lost");
+        tracked.setPoseValid(true);
+        for (int i = 0; i < 30; ++i) tracked.update(1.0f / 90, head);
+        tracked.rig(after);
+        ck(!std::equal(before, before + 16, after), "movement resumes when HMD tracking returns");
+    }
+    {   // A foreground game takes the sticks even while Frame Home remains visible.
+        Locomotion background;
+        background.setWorld(w);
+        const float aimDown[12] = {1, 0, 0, 0.2f, 0, 0.866f, 0.5f, 1.2f, 0, -0.5f, 0.866f, 0};
+        background.testInput(0, 0, 0, 1, aimDown);
+        background.update(1.0f / 90, head);
+        float target[3], before[16], after[16];
+        ck(background.testTarget(target), "a tracked controller can aim before the game takes focus");
+        background.rig(before);
+        background.setControllerInputEnabled(false);
+        background.testInput(0, 1, 1, 0, aimDown);
+        for (int i = 0; i < 30; ++i) background.update(1.0f / 90, head);
+        background.rig(after);
+        ck(std::equal(before, before + 16, after) && !background.testTarget(target),
+           "game input cannot walk, turn, or complete a pending teleport in the background");
+        background.setControllerInputEnabled(true);
+        background.update(1.0f / 90, head);
+        background.rig(after);
+        ck(std::equal(before, before + 16, after), "sticks held as focus returns stay inactive");
+        background.testInput(0, 0, 0, 0);
+        background.update(1.0f / 90, head);
+        background.testInput(0, 1, 1, 0);
+        for (int i = 0; i < 30; ++i) background.update(1.0f / 90, head);
+        background.rig(after);
+        ck(!std::equal(before, before + 16, after), "centering the sticks restores normal Home movement");
+    }
     {   // the stick in a seat (slide teleports): you dash out to its stand-up spot (none named: half a metre in front)
         Locomotion l2; l2.setWorld(w); l2.setOptions(1, 2, 0, 30, 2);
         float hd[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1.70f, 0, 1};

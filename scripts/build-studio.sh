@@ -88,7 +88,8 @@ stage_pc() {
     case "$target" in
         linux-x64)   mkdir -p "$stage/pc/bin" "$stage/pc/layer"
                      cp "$home/frame-home" "$home/frame-switcher" "$stage/pc/bin/"
-                     ${CXX:-g++} -O2 -shared -fPIC -std=c++17 -fvisibility=hidden -I"$ROOT/third_party/vulkan-headers/include" -I"$ROOT/src" \
+                     glslc -mfmt=num "$ROOT/layer/env_background.vert" -o "$home/env_background_spv.inc"
+                     ${CXX:-g++} -O2 -shared -fPIC -std=c++17 -fvisibility=hidden -I"$ROOT/third_party/vulkan-headers/include" -I"$ROOT/src" -I"$home" \
                         "$ROOT/layer/frame_home_layer.cpp" -o "$stage/pc/layer/libframe_home_layer.so" -lpthread
                      cp "$FRAME_PAYLOAD_DIR/layer/env_ps.spv" "$stage/pc/layer/"
                      cp "$FRAME_PAYLOAD_DIR/install.sh" "$stage/pc/" && chmod +x "$stage/pc/install.sh" "$stage"/pc/bin/* ;;

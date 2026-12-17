@@ -9,9 +9,12 @@
 //     legacy:  also run the layer's old way (shared slot read as it is) and show the test catches what it got wrong
 // Also: the State layouts of a mismatched pair (an older Frame Home with this layer, and the other way) fail safe.
 //
-// Build (from the repo): g++ -O1 -g -std=c++17 -fsanitize=thread -Ithird_party/vulkan-headers/include -Isrc
-//   tests_loco/env_share_test.cpp -o env_share_test -lpthread
+// Build with CMake: configure with -DFRAME_TESTS=ON, then build the env_share_test target.
+// For ThreadSanitizer, configure a separate build with -DCMAKE_CXX_FLAGS="-g -fsanitize=thread".
 #include "../layer/frame_home_layer.cpp"
+#include "gamescope_focus.h"
+#include "world_apps.h"
+#include "steam_library.h"
 
 #include <sys/wait.h>
 
@@ -201,14 +204,55 @@ int main(int argc, char** argv) {
     const bool legacy = process && argc > 3 && !std::strcmp(argv[3], "legacy");   // (racy by design: processes only)
     std::printf("env_share_test: %.1f s per run, writer as a %s\n", seconds, process ? "process" : "thread");
 
+    {
+        const float rig[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 3,0,0,1};
+        const float newInverse[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, -5,0,0,1};
+        const vr::HmdMatrix34_t inTracking = {{{1,0,0,0}, {0,1,0,1.35f}, {0,0,1,-2}}};
+        const auto pinned = worldapps::transform(rig, inTracking);
+        const auto moved = worldapps::transform(newInverse, pinned);
+        expect(pinned.m[0][3] == 3 && moved.m[0][3] == -2 && moved.m[1][3] == 1.35f && moved.m[2][3] == -2,
+               "a pin keeps its world position when the player changes tracking-to-world offset");
+        char path[] = "/tmp/frame-home-app-pins.XXXXXX";
+        const int file = mkstemp(path);
+        expect(file >= 0, "make a temporary app pin file");
+        if (file >= 0) {
+            ::close(file);
+            expect(worldapps::writePins(path, {{"room \"A\".fenv", 361420, pinned}}), "save a window pin atomically");
+            const auto saved = worldapps::readPins(path);
+            expect(saved.size() == 1 && saved[0].home == "room \"A\".fenv" && saved[0].app == 361420 && saved[0].pose.m[1][3] == 1.35f,
+                   "restore the saved home, app and world pose");
+            ::unlink(path);
+        }
+    }
+    {
+        char path[] = "/tmp/frame-home-manifest.XXXXXX";
+        const int file = mkstemp(path);
+        expect(file >= 0, "make a temporary Steam app manifest");
+        if (file >= 0) {
+            ::close(file);
+            std::ofstream(path) << R"vdf("AppState" {
+                "appid" "361420"
+                "unrelated" "name"
+                "name" "Astroneer"
+                "StateFlags" "4"
+                "installdir" "ASTRONEER"
+                "Nested" { "name" "not the app name" }
+            })vdf";
+            const auto app = steamlibrary::readManifest(path);
+            expect(app.id == 361420 && app.name == "Astroneer", "find an installed Steam app without reading nested values as its title");
+            ::unlink(path);
+        }
+    }
+
     // Mismatched pairs: what the layer maps of each State a Frame Home might send.
     {
         const auto v5 = envshare::stateLayout(5, envshare::kStateV5Size), v6 = envshare::stateLayout(6, envshare::kStateV6Size),
-                   v7 = envshare::stateLayout(6, sizeof(envshare::State)), shortV6 = envshare::stateLayout(6, envshare::kStateV6Size - 8),
+                   v7 = envshare::stateLayout(6, envshare::kStateV7Size), v8 = envshare::stateLayout(6, sizeof(envshare::State)), shortV6 = envshare::stateLayout(6, envshare::kStateV6Size - 8),
                    shortV5 = envshare::stateLayout(5, envshare::kStateV5Size - 1), v5big = envshare::stateLayout(5, sizeof(envshare::State));
         expect(v5.size == envshare::kStateV5Size && !v5.motion, "an older (v5) Frame Home's State: mapped to its end, no Motion");
         expect(v6.size == envshare::kStateV6Size && v6.motion, "a v6 Frame Home's State: mapped to its end (no sequence counts)");
-        expect(v7.size == sizeof(envshare::State) && v7.motion, "this Frame Home's State: all of it");
+        expect(v7.size == envshare::kStateV7Size && v7.motion, "a v7 State: sequence counts without the background flag");
+        expect(v8.size == sizeof(envshare::State) && v8.motion, "this Frame Home's State: all of it");
         expect(!shortV6.size && !shortV5.size, "a State shorter than its Hello says: not mapped at all");
         expect(v5big.size == envshare::kStateV5Size, "a v5 Hello with a bigger State: only v5's part read");
         envshare::State s;
@@ -217,6 +261,16 @@ int main(int argc, char** argv) {
         expect(!envshare::seqlocked(&s, sizeof s), "a State that says v6: read the old way (two copies compared)");
         s.version = envshare::kStateVersion;
         expect(!envshare::seqlocked(&s, envshare::kStateV6Size), "a v6-sized mapping: no sequence counts read past its end");
+        expect(envshare::seqlocked(&s, envshare::kStateV7Size), "a v7-sized mapping still has sequence counts");
+        s.useSteamVrBackground = 1;
+        expect(!envshare::steamVrBackground(&s, envshare::kStateV7Size), "a v7-sized mapping has no background flag");
+        expect(envshare::steamVrBackground(&s, sizeof s), "a flat game hands the background to SteamVR");
+        s.version = 7;
+        expect(!envshare::steamVrBackground(&s, sizeof s), "ignore the background flag in an older producer's state");
+        expect(gamescope::focusedGame("GAMESCOPE_FOCUSED_APP = 361420") == 361420, "Gamescope reports Astroneer as a flat game");
+        expect(!gamescope::focusedGame("GAMESCOPE_FOCUSED_APP = 769") &&
+               !gamescope::focusedGame("GAMESCOPE_FOCUSED_APP = ") &&
+               !gamescope::focusedGame("GAMESCOPE_FOCUSED_APP = 361420x"), "Steam UI, empty focus and invalid values do not indicate a game");
         // The Hello itself didn't change: an older layer (which takes v5 and v6 Hellos only) still pairs with this one.
         envshare::Hello h;
         expect(h.version == 6, "the Hello is still v6 (an older layer accepts it)");

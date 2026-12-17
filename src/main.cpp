@@ -20,6 +20,8 @@
 #include "core/audio.h"
 #include "video_screens.h"
 #include "env_export.h"
+#include "gamescope_focus.h"
+#include "world_apps.h"
 #include "perf_settings.h"
 #include "thermal.h"
 #include "fenv.h"
@@ -35,6 +37,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -55,6 +58,9 @@ float g_volume = 1.0f;                   // Settings: all of the home's sound (t
 namespace {
 
 constexpr float kNear = 0.05f;
+#ifndef _WIN32
+volatile std::sig_atomic_t stopVrRequested = 0;
+#endif
 
 // Reversed-Z, infinite-far Vulkan projection (y-down) from view-space tangents (x right, y up).
 Mat4 projection(float l, float r, float b, float t) {
@@ -135,6 +141,7 @@ std::vector<std::string> currentHome() {
     while (std::getline(lines, name))
         if (!name.empty() && fs::exists(envs / name, ec)) home.push_back((envs / name).string());
     if (!home.empty()) return home;
+    if (fs::file_size(rootDir() / "current", ec) == 0 && !ec) return {};
     std::vector<std::string> all;
     for (const auto& e : fs::directory_iterator(envs, ec))
         if (e.path().extension() == ".apk" || e.path().extension() == ".fenv") all.push_back(e.path().string());
@@ -1213,6 +1220,7 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
     HomeSounds pendingSounds;                        // ...and its sounds, decoded
     HomeReport pendingReport;                        // ...and its report (report.json, for the Debug page)
     VideoScreens videos;                            // the home's video screens: their pictures and their sound
+    g_audioMuted = true;
     AudioPlayer ambience, addedSound;               // the home's own ambience; a background sound added in Frame Studio
     std::string playingSound;                        // the added sound's file + stamp, as playing
     float soundBase[2] = {1, 1};                     // the home's and the added sound's own volumes (times g_volume)
@@ -1277,7 +1285,22 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
     };
     auto checkHome = [&] {
         const std::vector<std::string> want = follow ? currentHome() : apks;
-        if (want.empty()) return;
+        if (want.empty()) {
+            if (scene) {
+                g_audioMuted = true;
+                if (soundJob.joinable()) soundJob.join();
+                soundReady = false;
+                ambience.stop();
+                addedSound.stop();
+                videos.stop();
+                r.unload();
+                scene.reset();
+                shown.clear();
+                texturesUntil = {};
+                fade = 0;
+            }
+            return;
+        }
         const std::string file = fileSig(want) + stamp(worldPathFor(want.front())), edits = stamp(editsPathFor(want.front()));
         if (want != shown || file != shownFile) {
             if (file + edits != failed) startLoad(want);
@@ -1323,7 +1346,14 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
                                fromHmd34(vrcompat::eyeToHead(vr::Eye_Right))};
     auto start = std::chrono::steady_clock::now();      // the shader clock (Animations off holds it)
     const auto loopEpoch = start;
-    vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
+    vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]{};
+    auto validHeadPose = [](const vr::TrackedDevicePose_t& pose) {
+        if (!pose.bPoseIsValid) return false;
+        for (const auto& row : pose.mDeviceToAbsoluteTracking.m)
+            for (float value : row)
+                if (!std::isfinite(value)) return false;
+        return true;
+    };
     Mat4 head = {};
     head.m[0] = head.m[5] = head.m[10] = head.m[15] = 1;
     head.m[13] = 1.6f;
@@ -1385,6 +1415,7 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             if (v >= PerfSettings::kAutoMin && v <= PerfSettings::kAutoMax) autoScales[key] = v;
     }
     auto homeKey = [&] { std::string k; for (const auto& f : shown) k += fs::path(f).filename().string() + "+"; return k; };
+    std::string appHomeKey;
     auto rememberScale = [&] {
         if (shown.empty()) return;
         autoScales[homeKey()] = scale;
@@ -1425,6 +1456,7 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
     };
     uint64_t frameStartNs = 0, frameTarget = 0;
     uint64_t posePhotonNs = 0;                       // system mode: when the frame's pose was predicted for (its light)
+    uint64_t audibleSinceNs = 0;                     // wait for the layer to sample the newly visible home
     uint64_t lastLocoTarget = 0;                     // system mode: the last frame's target (walking steps by targets)
     int frameStride = 1;                             // system mode: compositor samples per frame (2: half rate)
     auto movingUntil = std::chrono::steady_clock::time_point{};   // half rate: drawn at full rate until then (moving)
@@ -1446,14 +1478,72 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
     bool haveLastRig = false;
     float frozenT = -1;                              // Settings > Animations off: the clock the home holds at
     bool dashboard = false;                          // system mode: the Steam menu is open
-    auto dashChecked = std::chrono::steady_clock::now();
+    auto dashChecked = std::chrono::steady_clock::time_point{};
     vr::EVRSceneApplicationState sceneState = vr::EVRSceneApplicationState_None;   // system mode: a game's (every 250 ms)
     bool inGame = false;                             // system mode: a game is on screen and the home is stopped
+    GamescopeFocus gamescopeFocus;
+    worldapps::Panels worldApps;
+    if (system) {
+        worldApps.open(rootDir());
+#ifndef _WIN32
+        std::signal(SIGTERM, [](int) { stopVrRequested = 1; });
+#endif
+    }
+    uint32_t flatGame = 0;
+    bool waitingForHomeFrame = false;
+    uint64_t publicationOnResume = 0;
     while (running) {
+#ifndef _WIN32
+        if (stopVrRequested) break;
+#endif
         vr::VREvent_t ev;
-        while (vr::VRSystem()->PollNextEvent(&ev, sizeof(ev)))
+        while (vr::VRSystem()->PollNextEvent(&ev, sizeof(ev))) {
             if (ev.eventType == vr::VREvent_Quit) { vr::VRSystem()->AcknowledgeQuit_Exiting(); running = false; quitAsked = true; }
+            if (ev.eventType == vr::VREvent_SceneApplicationStateChanged || ev.eventType == vr::VREvent_SceneApplicationChanged)
+                dashChecked = {};
+        }
         if (!running) break;
+        if (system) {
+            const uint32_t app = gamescopeFocus.game();
+            Mat4 worldFromTracking;
+            loco.rig(worldFromTracking.m);
+            const Mat4 trackingFromWorld = rigidInverse(worldFromTracking);
+            if (!scene) appHomeKey.clear();
+            worldApps.update(appHomeKey, app, worldFromTracking.m, trackingFromWorld.m);
+            if (app) {
+                if (app != flatGame) LOG("Gamescope app %u has focus: SteamVR draws the background", app);
+                if (!flatGame) {
+                    env.state()->useSteamVrBackground = 1;
+                    loco.setControllerInputEnabled(false);
+                    g_audioMuted = true;
+                    audibleSinceNs = 0;
+                    ambience.pause(true);
+                    addedSound.pause(true);
+                }
+                flatGame = app;
+                env.poll();
+                env.connect();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                lastFrame = animTick = std::chrono::steady_clock::now();
+                lastLocoTarget = 0;
+                continue;
+            }
+            if (flatGame) {
+                flatGame = 0;
+                waitingForHomeFrame = true;
+                publicationOnResume = env.state()->published.load();
+                ambience.pause(false);
+                addedSound.pause(false);
+                LOG("Gamescope game released focus: drawing Frame Home again");
+            }
+            // Stay on SteamVR's background until a fresh frame is ready. If there is no selected
+            // home, leave SteamVR in place until the next selection can publish a visible frame.
+            if (waitingForHomeFrame && scene && env.state()->published.load() != publicationOnResume) {
+                waitingForHomeFrame = false;
+                env.state()->useSteamVrBackground = 0;
+            }
+        }
+        dashboard = vr::VROverlay() && vr::VROverlay()->IsDashboardVisible();
         if (!system) {   // a scene app (a PC): SteamVR's compositor fades the view, and `fade` follows it over the same 0.3 s
             const float dtFade = 1.0f / hz / 0.3f;
             fade = fadeTarget > fade ? std::min(fadeTarget, fade + dtFade) : std::max(fadeTarget, fade - dtFade);
@@ -1466,9 +1556,12 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             worker.join();
             if (loadState == 2) {
                 r.setDynamicMeshes(pending->animatedMeshes);   // Clay / glTF animation: re-uploaded each frame
+                g_audioMuted = true;
+                audibleSinceNs = 0;
                 videos.stop();                                 // (the last home's screens: their meshes are going)
                 r.beginLoad(*pending);
                 scene.reset();                                 // the old home's meshes are gone from the GPU now
+                appHomeKey.clear();
                 uploading = true;
                 uploadStart = std::chrono::steady_clock::now();
             }
@@ -1519,6 +1612,7 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
                 animTime = 0;
                 animLength = scene->animDuration > 0 ? scene->animDuration : 60.0f;
                 shown = pendingHome;
+                appHomeKey = homeKey();
                 shownFile = file;
                 shownEdits = edits;
                 {   // this world's own settings (none: the headset's)
@@ -1568,7 +1662,7 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
                 pending.reset();
             }
             loadState = 0;
-            fadeTarget = 1;
+            fadeTarget = texturesUntil == std::chrono::steady_clock::time_point{} ? 1 : 0;
         }
         const auto now = std::chrono::steady_clock::now();
         if (soundReady.exchange(false)) {             // sounds decoded after an edit: they play now
@@ -1792,16 +1886,17 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             // Auto resolution waits it out: the GPU is shared then, and its times would only lower the home's size.
             if (now - dashChecked > std::chrono::milliseconds(250)) {
                 dashChecked = now;
-                dashboard = vr::VROverlay() && vr::VROverlay()->IsDashboardVisible();
                 sceneState = vr::VRApplications() ? vr::VRApplications()->GetSceneApplicationState() : vr::EVRSceneApplicationState_None;
             }
+            loco.setControllerInputEnabled(!dashboard && !waitingForHomeFrame && sceneState == vr::EVRSceneApplicationState_None &&
+                                           vr::VRSystem()->IsInputAvailable());
             // A game loading (launched, or connected and waiting to be shown): the home is what's on screen meanwhile,
             // so it keeps going at full rate, never idle.
             const bool gameLoading = sceneState == vr::EVRSceneApplicationState_Starting || sceneState == vr::EVRSceneApplicationState_Waiting;
             // Nobody looking (the compositor is idle, passthrough, or no layer yet): a frame a second keeps one fresh
             // for the layer (it goes back to Aurora only after 5 s without one); waking every 50 ms catches Aurora's
             // slot being drawn again, and then it's full rate. No layer yet: every 100 ms (it connects once a second).
-            const bool idle = !layer || (env.sinceSampled() > 1.0 && !gameLoading);
+            const bool idle = !layer || (env.sinceSampled() > 1.0 && !gameLoading && !(waitingForHomeFrame && scene));
             // (an idle home still loads at full speed: uploading, or its textures' 8 s window)
             const bool loadingIn = uploading || texturesUntil != std::chrono::steady_clock::time_point{};
             // A game on screen (running, and the home not drawn for a second): nothing of the home runs. No frames,
@@ -1839,7 +1934,9 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             pacer.stride = frameStride;
             if (idle && !layer && !loadingIn) std::this_thread::sleep_for(std::chrono::milliseconds(100));
             else if (idle && !loadingIn)
-                for (int i = 0; i < 20 && env.sinceSampled() > 1.0 && running; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                for (int i = 0; i < 20 && env.sinceSampled() > 1.0 && running && !gamescopeFocus.game(); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (idle && gamescopeFocus.game()) continue;
             // One frame per compositor frame, timed to be finished just before the compositor samples it (see
             // SystemPacer): the frame is made (CPU, then GPU) and published the moment the GPU is done.
             pacer.period = 1.0 / hz;
@@ -1863,17 +1960,15 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, predict, poses, vr::k_unMaxTrackedDeviceCount);
             r.exportSlot = env.beginFrame();
         } else {
+            loco.setControllerInputEnabled(!dashboard && vr::VRSystem()->IsInputAvailable());
+            poses[vr::k_unTrackedDeviceIndex_Hmd] = {};
             vr::VRCompositor()->WaitGetPoses(poses, vr::k_unMaxTrackedDeviceCount, nullptr, 0);
             frameStartNs = envshare::nowNs();
         }
-        {   // A pose with a NaN or infinity in it (tracking glitch) is taken as no pose: one would poison the rig for good.
-            const vr::TrackedDevicePose_t& hp = poses[vr::k_unTrackedDeviceIndex_Hmd];
-            bool valid = hp.bPoseIsValid;
-            for (int i = 0; i < 3 && valid; ++i)
-                for (int k = 0; k < 4 && valid; ++k) valid = std::isfinite(hp.mDeviceToAbsoluteTracking.m[i][k]);
-            loco.setPoseValid(valid);
-            if (valid) head = fromHmd34(hp.mDeviceToAbsoluteTracking);
-        }
+        const vr::TrackedDevicePose_t& hp = poses[vr::k_unTrackedDeviceIndex_Hmd];
+        const bool tracking = validHeadPose(hp);
+        loco.setPoseValid(tracking);
+        if (tracking) head = fromHmd34(hp.mDeviceToAbsoluteTracking);
         const auto frameNow = std::chrono::steady_clock::now();
         float frameDt = std::chrono::duration<float>(frameNow - lastFrame).count();
         // System mode: each frame is shown at its target, so walking and turning step by the time between targets
@@ -1889,6 +1984,11 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
         Mat4 rig;
         loco.rig(rig.m);
         const Mat4 headWorld = mul(rig, head);
+        const bool visible = scene && fade > 0.01f && (!system || !exportLost);
+        if (!visible) audibleSinceNs = 0;
+        else if (!audibleSinceNs) audibleSinceNs = envshare::nowNs();
+        g_audioMuted = !visible || (system && (env.sinceSampled() > 1.0 ||
+                                               env.state()->sampledNs.load() < audibleSinceNs));
         videos.update(r, &headWorld.m[12], &headWorld.m[0], g_volume, g_audioMuted.load());
         if (system) {
             env.state()->fade = static_cast<uint32_t>(fade * loco.blinkLevel() * 1000);
@@ -1987,7 +2087,6 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
             }
             animMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - an).count();
         }
-        if (system) g_audioMuted = env.sinceSampled() > 1.0;   // the environment isn't on screen (a game, passthrough)
         {   // the teleport arc, landing and seat markers, drawn into this frame (so they show in system mode too)
             guideVerts.clear();
             const float gt = std::chrono::duration<float>(frameNow - loopEpoch).count();
@@ -2029,21 +2128,24 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
         // for the frame before, no longer age it). The rig, culling and the rest stay with the first read; the frame
         // is published with the pose it was drawn from. FH_NO_LATE_POSE=1: the first read only (A/B).
         static const bool latePoseOff = std::getenv("FH_NO_LATE_POSE") != nullptr;
-        if (system && posePhotonNs && !latePoseOff)
+        if (system && tracking && posePhotonNs && !latePoseOff)
             r.latePose = [&](EyeView out[2]) {
                 const uint64_t nowL = envshare::nowNs();
                 const float ahead = posePhotonNs > nowL ? (posePhotonNs - nowL) / 1e9f : 0.0f;
-                vr::TrackedDevicePose_t lp[vr::k_unMaxTrackedDeviceCount];
+                vr::TrackedDevicePose_t lp[vr::k_unMaxTrackedDeviceCount]{};
                 vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, ahead, lp, vr::k_unMaxTrackedDeviceCount);
                 const vr::TrackedDevicePose_t& hp = lp[vr::k_unTrackedDeviceIndex_Hmd];
-                bool valid = hp.bPoseIsValid;
-                for (int i = 0; i < 3 && valid; ++i)
-                    for (int k = 0; k < 4 && valid; ++k) valid = std::isfinite(hp.mDeviceToAbsoluteTracking.m[i][k]);
-                if (!valid) return false;
+                if (!validHeadPose(hp)) return false;
                 const Mat4 lh = fromHmd34(hp.mDeviceToAbsoluteTracking);
                 // (a jump since the first read, e.g. tracking recentred: that frame keeps the first)
                 const float dx = lh.m[12] - head.m[12], dy = lh.m[13] - head.m[13], dz = lh.m[14] - head.m[14];
                 if (dx * dx + dy * dy + dz * dz > 0.05f * 0.05f) return false;
+                // The two reads target the same display time. Reject an abrupt rotation between them too.
+                float rotationTrace = 0.0f;
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int component = 0; component < 3; ++component)
+                        rotationTrace += head.m[axis * 4 + component] * lh.m[axis * 4 + component];
+                if (rotationTrace < 2.88f) return false;   // approximately 20 degrees
                 head = lh;
                 const Mat4 hw = mul(rig, head);
                 for (int e = 0; e < 2; ++e) out[e] = eyeFromPose(mul(hw, eyeToHead[e]), proj[e]);
@@ -2140,6 +2242,7 @@ int runVr(const std::vector<std::string>& apks, bool system = false) {
         if (++frames == 1) LOG("first frame submitted");
         if (frames % 5400 == 0) LOG("%llu frames", static_cast<unsigned long long>(frames));   // alive (about once a minute)
     }
+    worldApps.close();
     if (quitAsked && !restart) {   // SteamVR wants the scene for a game (or room setup) now, and kills a home that takes
                                    // more than 5 s: off SteamVR at once, no waiting for a load under way; the system frees
                                    // the rest.

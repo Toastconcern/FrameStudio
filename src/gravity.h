@@ -325,6 +325,7 @@ public:
     bool falling() const { return falling_; }
     int respawns() const { return respawns_; }
     V head(const float headT[16]) const { return toWorld(V(&headT[12])); }
+    void stopWalking() { walkV_ = V(); }
     void setSpeed(float metresPerSecond) { speed_ = metresPerSecond; }   // the walk stick at full deflection
 
     // One frame: moveX / moveY the walk stick (-1..1), turn the turn to make now (radians, + = left).

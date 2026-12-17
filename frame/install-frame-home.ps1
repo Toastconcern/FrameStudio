@@ -61,7 +61,7 @@ if ("$arch".Trim() -ne "aarch64") { throw "$HostName is a $arch machine, not a S
 
 if ($Uninstall) {
     # (never installed from a copy like this one: Frame Home itself puts SteamVR's environment back)
-    & $ssh $HostName "if [ -f frame-home/.install/frame/install.sh ]; then sh frame-home/.install/frame/install.sh uninstall; else frame-home/bin/frame-home --uninstall; fi"
+    & $ssh $HostName "if [ -f frame-home/uninstall.sh ]; then sh frame-home/uninstall.sh uninstall; elif [ -f frame-home/.install/frame/install.sh ]; then sh frame-home/.install/frame/install.sh uninstall; elif [ -x frame-home/bin/frame-home ]; then frame-home/bin/frame-home --uninstall; fi"
 } else {
     Say "copying Frame Home"
     & $ssh $HostName "rm -rf frame-home/.install/frame"

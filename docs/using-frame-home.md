@@ -3,6 +3,13 @@
 Once Frame Home is installed (see [install-frame-home.md](install-frame-home.md)), your home is the Steam Frame's
 environment. It shows when no game is running, behind the Steam menu, and while games load.
 
+## Frame Home shell
+
+The `frame-shell` branch adds an Apps tab for installed Steam titles and Brave when its Flatpak is present.
+On Gamescope, Frame Home starts on Apps and asks SteamVR to show its workspace when the dashboard opens.
+The Environments, Settings, and Debug tabs are still available from the same workspace. SteamVR continues
+to provide tracking, display composition, and its system controls.
+
 ## The Environments panel
 
 Frame Home adds a panel called **Environments** to the Steam menu. It starts with SteamVR on its own.
@@ -38,6 +45,13 @@ The kinds you may see:
 | Meta home | A Meta Quest home `.apk` |
 | Meta home, footprint only / vista only | Half of a Meta home pair |
 | Footprint + Vista | Two `.apk` files listed as a pair (see below) |
+
+Use **Use SteamVR Environment** in the Environments panel to hand the view back to SteamVR. You can then choose
+Aurora or Image Reprojection in SteamVR settings. Select **Use Frame Home** to return to the last selected home,
+or select an environment card to apply that home.
+
+Importing an environment in the headset adds it to your library. Select its card to apply it. Its sound starts
+once the home is visible.
 
 ### From a terminal
 
@@ -85,6 +99,16 @@ line with both file names to `~/frame-home/pairs.txt`:
 haven2025.apk calming.apk
 ```
 
+## Pinning a floating Steam app
+
+Open a 2D app from Steam and place its floating window with SteamVR’s window controls. Use the pin button below
+the window. The pin saves the app and its position in the current Frame Home. Focus the app again and click the
+highlighted pin to remove it. Frame Home can reopen pinned Steam apps when you return to that home.
+
+For a dedicated Brave tab, give it its own window and launch it as a Steam shortcut. Frame Home pins the app
+window identified by Gamescope. The earlier comfort behavior still applies while a flat game has focus, so
+SteamVR draws the background until focus returns to Home.
+
 ## Moving around
 
 Frame Home moves you the way Meta's homes do. You start at the home's spawn point, its floor on your real floor.
@@ -105,7 +129,8 @@ More details:
 - Seated, you can still turn, but you stay put.
 - Falling is real. If you fall further than the home's limit, you are put back at the spawn point.
 - Some homes have gravity zones (walls you can walk up, small planets).
-- **With the Steam menu open, the controllers belong to the menu.** Nothing moves you until you close it.
+- **Frame Home uses your VR controllers’ sticks.** In the Steam menu or a foreground game, those controls go to SteamVR or the game. Center the sticks when you return to Frame Home to move again.
+- **While a 2D game has focus, SteamVR draws the background.** Frame Home pauses rendering and sound so the game has the GPU. Your home returns after the game releases focus.
 
 ## Settings
 

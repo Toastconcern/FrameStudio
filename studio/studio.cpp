@@ -11366,10 +11366,14 @@ struct Studio {
             }
             setInstallStatus(uninstall ? "Restoring SteamVR's environment\u2026" : "Installing on the headset\u2026");
             out.clear();
-            rc = run(ssh + L"\"sed -i 's/\\r$//' frame-home/.install/frame/install.sh 2>/dev/null; sh frame-home/.install/frame/install.sh" +
-                     (uninstall ? L" uninstall" : L"") + L"\"", L"", out);
-            if (uninstall && rc != 0 && out.find("No such file") != std::string::npos)   // never installed from here
-                rc = run(ssh + L"\"frame-home/bin/frame-home --uninstall\"", L"", out);
+            if (uninstall) {
+                rc = run(ssh + L"\"if [ -f frame-home/uninstall.sh ]; then sh frame-home/uninstall.sh uninstall; "
+                         L"elif [ -f frame-home/.install/frame/install.sh ]; then "
+                         L"sed -i 's/\\r$//' frame-home/.install/frame/install.sh; sh frame-home/.install/frame/install.sh uninstall; "
+                         L"elif [ -x frame-home/bin/frame-home ]; then frame-home/bin/frame-home --uninstall; fi\"", L"", out);
+            } else {
+                rc = run(ssh + L"\"sed -i 's/\\r$//' frame-home/.install/frame/install.sh; sh frame-home/.install/frame/install.sh\"", L"", out);
+            }
             // The installer's own verdict (its tools' log lines can arrive after it).
             std::string msg = lastLine(out);
             if (const size_t at = out.rfind("frame-install: "); at != std::string::npos)

@@ -77,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File install-frame-home.ps1 -HostName steamo
 | Option | Meaning |
 |---|---|
 | `-HostName HOST` | The headset's SSH address. Default `steamos@frame`. A name without `user@` gets `steamos@` added. |
-| `-Uninstall` | Give the environment back to SteamVR (files stay). |
+| `-Uninstall` | Remove Frame Home and give the environment back to SteamVR. |
 | `file.fenv ...` | Environments to copy. The first is the one shown. |
 
 ### Linux and macOS
@@ -89,7 +89,7 @@ sh install-frame-home.sh --host steamos@192.168.1.50 my-home.fenv another.fenv
 | Option | Meaning |
 |---|---|
 | `--host HOST` | The headset's SSH address. Default `steamos@frame`. A name without `user@` gets `steamos@` added. |
-| `--uninstall` | Give the environment back to SteamVR (files stay). |
+| `--uninstall` | Remove Frame Home and give the environment back to SteamVR. |
 | `file.fenv ...` | Environments to copy. The first is the one shown. |
 | `-h`, `--help` | Show the usage. |
 
@@ -174,10 +174,12 @@ Frame Home.
 | Studio | **Headset > Install on Steam Frame...**, then **Restore SteamVR's Environment** |
 | Windows | `powershell -ExecutionPolicy Bypass -File install-frame-home.ps1 -Uninstall` |
 | Linux, macOS | `sh install-frame-home.sh --uninstall` |
-| On the headset | `sh payload/install.sh uninstall` |
+| On the headset | `sh ~/frame-home/uninstall.sh uninstall` |
 
-This gives the environment back to SteamVR. SteamVR's own environment returns once SteamVR restarts.
-Your environments and the programs in `~/frame-home` stay. To remove everything, delete `~/frame-home` afterwards.
+Uninstall removes the Frame Home programs, compositor layer and SteamVR panel registration, and restores the
+SteamVR environment settings saved during installation. If the old environment is still visible, restart SteamVR.
+Your imported environments and Frame Home preferences stay in `~/frame-home`. Older installers did not save
+the original SteamVR settings, so uninstalling an older installation clears the environment overrides.
 
 ## The emergency off switch
 

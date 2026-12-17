@@ -25,6 +25,7 @@
 #include "perf_settings.h"
 #include "home_platform.h"
 #include "dashboard_icon.h"
+#include "steam_library.h"
 
 #include <openvr.h>
 
@@ -520,6 +521,12 @@ bool importFile(const ImportFile& f, std::atomic<uintmax_t>& copied, std::string
     }
     if (ok && fs::file_size(part, ec) != f.size) { error = "it changed while it was copied"; ok = false; }
     const fs::path to = ok ? importTarget(envs, f.path.filename()) : fs::path();
+    // An import into an empty library waits for selection. Append mode also preserves a concurrent selection.
+    const fs::path selection = rootDir() / "current";
+    if (ok && !fs::exists(selection, ec) && scanEnvs().empty()) {
+        std::ofstream current(selection, std::ios::app);
+        if (!current) { error = "can't save the environment selection"; ok = false; }
+    }
     if (ok) { fs::rename(part, to, ec); if (ec) { error = ec.message(); ok = false; } }
     if (!ok) fs::remove(part, ec);
     fs::remove(staging, ec);                            // (only when empty)
@@ -1049,7 +1056,10 @@ struct Panel {
     std::string toast;
     bool toastError = false;
     double toastUntil = 0;
-    int page = 0;                       // 0 environments, 1 settings, 2 debug, 3 import (from the Environments page)
+    int page = 0;
+    static constexpr int kAppsPage = 4, kAppRowId = 200000;
+    bool shell = false;
+    std::vector<steamlibrary::App> apps;
     PerfSettings perf;
     std::string stats;                  // a line from Frame Home's stats.json
     std::future<std::string> buildHash; // the installed files' hash (Updates::installedHash), for the Settings page's
@@ -1059,10 +1069,12 @@ struct Panel {
     DebugInfo info;                     // ...and what it shows of stats.json and report.json
     static constexpr int kShotId = 9200, kDebugOffId = 9201;
     // Frame Home (frame-home --system), as the panel's loop sees it; the header's button restarts or starts it.
-    enum class Home { Running, Stopped, TurnedOff, Restarting };
+    enum class Home { Running, Stopped, TurnedOff, Restarting, SteamVR };
     Home home = Home::Running;
     bool restartAsked = false;          // the button was clicked: the loop restarts or starts it
-    static constexpr int kHomeId = 9100, kUpdateId = 9102;
+    bool systemEnvironment = false;
+    bool steamVrAsked = false;
+    static constexpr int kHomeId = 9100, kUpdateId = 9102, kSteamVrId = 9103;
     // Import (page 3): its card on the Environments page, Back, Look Again, and its rows kImportRowId + index.
     static constexpr int kImportCardId = 9300, kImportBackId = 9301, kImportAgainId = 9302, kImportRowId = 100000;
     std::vector<ImportFile> imports;    // what was found
@@ -1107,7 +1119,7 @@ struct Panel {
     // Fling after a drag: speed gain, top speed (px/s) and how fast it slows (1/s; lower coasts further).
     // FH_SCROLL_FLING_GAIN / _MAX / _DECAY override.
     float kFlingGain = 1.0f, kFlingMax = 12000.0f, kFlingDecay = 2.2f;
-    Scroll sc[4];
+    Scroll sc[5];
     float viewH() const { return static_cast<float>(H - kTop); }
     float maxScroll(int p) const { return std::max(0.0f, sc[p].content - viewH()); }
     std::vector<float> hoverT;          // per card, 0..1, eased
@@ -1236,7 +1248,7 @@ struct Panel {
             if (importing->done) {
                 const std::shared_ptr<ImportJob> j = std::move(importing);
                 if (!j->ok) say("Couldn't import " + j->file.name + " (" + j->error + ")", true, 4);
-                else say("Imported " + j->name + (isFenvBundlePath(j->name) ? ": unpacking its environments" : ""), false, 3);
+                else say("Imported " + j->name + (isFenvBundlePath(j->name) ? ": unpacking its environments" : ". Select it in Environments to apply."), false, 4);
                 if (j->ok) for (ImportFile& f : imports) if (f.path == j->file.path) f.present = true;
             }
         }
@@ -1507,18 +1519,19 @@ struct Panel {
     }
 
     // ── Environments ──
+    float environmentTop() const { return systemEnvironment ? 72.0f : 8.0f; }
     float envContent() const {   // (the cards, and the Import card after them)
         const int rows = (static_cast<int>(envs.size()) + 1 + kCols - 1) / kCols;
-        return 8 + rows * (kCardH + kGap) - kGap + 40;
+        return environmentTop() + rows * (kCardH + kGap) - kGap + 40;
     }
     void card(size_t i) {
         Env& e = envs[i];
         const int cw = cardW();
         const float x0 = static_cast<float>(kPad + (i % kCols) * (cw + kGap));
-        const float y0 = kTop + 8 + static_cast<float>(i / kCols) * (kCardH + kGap) - sc[0].pos;
+        const float y0 = kTop + environmentTop() + static_cast<float>(i / kCols) * (kCardH + kGap) - sc[0].pos;
         const float x1 = x0 + cw, y1 = y0 + kCardH, imgB = y0 + kThumbH;
         if (y0 > H + 4 || y1 < kTop - 4) return;
-        const bool cur = e.key == current, switching = e.key == switchingKey;
+        const bool cur = e.key == current && home != Home::SteamVR, switching = e.key == switchingKey;
         const float hv = i < hoverT.size() ? hoverT[i] : 0.0f;
         const bool pressing = pressed && pressHot == 10000 + static_cast<int>(i);
         cv.rect(x0, y0, x1, y1, kR, mix(kSurface, kSurfaceHi, hv));
@@ -1592,10 +1605,12 @@ struct Panel {
     }
     void renderEnvs() {
         sc[0].content = envContent();
+        if (systemEnvironment)
+            button(kPad, 8, "Use SteamVR Environment", kSteamVrId, home != Home::SteamVR);
         for (size_t i = 0; i < envs.size(); ++i) card(i);
         importCard(envs.size());
         if (envs.empty()) {   // under the Import card
-            const float cy = kTop + 8 + kCardH + 110;
+            const float cy = kTop + environmentTop() + kCardH + 110;
             const std::string a = "No environments yet", b = "Import one, or send one from Frame Studio: Headset > Install on Steam Frame.";
             head.draw(cv, (W - head.width(a)) * 0.5f, cy - 40, a, kText);
             small.draw(cv, (W - small.width(b)) * 0.5f, cy + 8, b, kMuted);
@@ -1605,7 +1620,7 @@ struct Panel {
     void importCard(size_t slot) {
         const int cw = cardW();
         const float x0 = static_cast<float>(kPad + (slot % kCols) * (cw + kGap));
-        const float y0 = kTop + 8 + static_cast<float>(slot / kCols) * (kCardH + kGap) - sc[0].pos;
+        const float y0 = kTop + environmentTop() + static_cast<float>(slot / kCols) * (kCardH + kGap) - sc[0].pos;
         const float x1 = x0 + cw, y1 = y0 + kCardH, imgB = y0 + kThumbH;
         if (y0 > H + 4 || y1 < kTop - 4) return;
         const bool hov = hotHover == kImportCardId;
@@ -1696,6 +1711,23 @@ struct Panel {
         sc[3].content = y + kRowH * imports.size() + 40;
     }
 
+    void renderApps() {
+        constexpr float rowHeight = 62;
+        const float x0 = kPad, x1 = W - kPad;
+        float y = kTop + 12 - sc[kAppsPage].pos;
+        if (apps.empty()) body.draw(cv, x0, y + 12, "No installed Steam apps found", kMuted);
+        for (size_t i = 0; i < apps.size(); ++i, y += rowHeight + 6) {
+            if (y + rowHeight < kTop || y > H) continue;
+            const int id = kAppRowId + static_cast<int>(i);
+            const bool hover = id == hotHover;
+            cv.rect(x0, y, x1, y + rowHeight, kR, hover ? kSurfaceHi : kSurface);
+            body.drawMid(cv, x0 + 22, y + rowHeight * 0.5f, apps[i].name, kText, x1 - 116);
+            label.drawMid(cv, x1 - 26 - label.width("Open"), y + rowHeight * 0.5f, "Open", hover ? kText : kMuted);
+            addHot(x0, y, x1, y + rowHeight, id, true);
+        }
+        sc[kAppsPage].content = 38 + apps.size() * (rowHeight + 6);
+    }
+
     // ── The whole panel ──
     void render() {
         hots.clear();
@@ -1703,18 +1735,21 @@ struct Panel {
         cv.clear(kBg);
         // Content, scrolled, under the header.
         cv.clip(0, kTop, W, H);
-        if (page == 0) renderEnvs(); else if (page == 1) renderSettings(); else if (page == 2) renderDebug(); else renderImport();
+        if (page == 0) renderEnvs(); else if (page == 1) renderSettings(); else if (page == 2) renderDebug(); else if (page == kAppsPage) renderApps(); else renderImport();
         cv.fade(0, H - 28, W, H, kBg, 0.0f, maxScroll(page) - sc[page].pos > 2 ? 0.9f : 0.0f);   // more below
         cv.fade(0, kTop, W, kTop + 22, 0x000000, sc[page].pos > 1 ? 0.35f : 0.0f, 0.0f);      // shadow under the header
         scrollbar();
         cv.noClip();
         // Header: the two pages as tabs (the open one underlined), and on the right Frame Home's state and button.
         {
-            const char* names[3] = {"Environments", "Settings", "Debug"};
+            const char* names[] = {"Environments", "Settings", "Debug", "Apps"};
+            const int order[] = {3, 0, 1, 2};
             const float y0 = 30, y1 = 84, cy = (y0 + y1) * 0.5f;
             float x = kPad;
-            for (int t = 0; t < 3; ++t) {
-                const bool on = page == t || (page == 3 && t == 0), hov = hotHover == 9000 + t;   // (Import is the Environments page's)
+            for (int t : order) {
+                if (t == 3 && !shell) continue;
+                const bool on = page == (t == 3 ? kAppsPage : t) || (page == 3 && t == 0);
+                const bool hov = hotHover == 9000 + t;
                 const float w = head.width(names[t]);
                 head.drawMid(cv, x, cy - 2, names[t], on ? kText : hov ? 0xc4c2bd : kFaint);
                 if (on) cv.rect(x, y1 - 6, x + w, y1 - 3, 1, kText);
@@ -1738,6 +1773,7 @@ struct Panel {
         const char* button = "";
         bool enabled = true, primary = false;
         switch (home) {
+            case Home::SteamVR: text = "Using SteamVR environment"; button = "Use Frame Home"; primary = true; break;
             case Home::Running: text = "Frame Home is running"; button = "Restart Frame Home"; break;
             case Home::Stopped: text = "Frame Home isn't running"; button = "Start Frame Home"; primary = true; break;
             case Home::Restarting: text = ""; button = "Restarting…"; enabled = false; break;
@@ -1864,6 +1900,7 @@ struct Panel {
             confirmKey.clear();
             if (same) return;        // Cancel, or the card
         }
+        if (id == kSteamVrId) { steamVrAsked = true; return; }
         if (id == kHomeId) {
             if (home != Home::Restarting) restartAsked = true;
             return;
@@ -1876,6 +1913,21 @@ struct Panel {
         if (id == kImportCardId) { openImport(); return; }
         if (id == kImportBackId) { page = 0; hotHover = -1; return; }
         if (id == kImportAgainId) { lookForImports(); return; }
+        if (id >= kAppRowId) {
+            const size_t index = static_cast<size_t>(id - kAppRowId);
+            if (shell && page == kAppsPage && index < apps.size()) {
+                const auto& app = apps[index];
+                if (steamlibrary::launch(app)) say("Opening " + app.name);
+                else say("Couldn't open " + app.name, true);
+            }
+            return;
+        }
+        if (id == 9003 && shell) {
+            apps = steamlibrary::installed();
+            page = kAppsPage;
+            hotHover = -1;
+            return;
+        }
         if (id >= kImportRowId) { if (page == 3) startImport(static_cast<size_t>(id - kImportRowId)); return; }
         if (id >= 9000 && id < 9003) {
             if (page != id - 9000) { page = id - 9000; hotHover = -1; sc[page].active = now - 10; if (page == 2) info = readDebugInfo(); }
@@ -1897,9 +1949,10 @@ struct Panel {
                 return;
             }
             if (!switchingKey.empty() && switchingKey == e.key) return;
-            if (e.key == current && switchingKey.empty()) { say("Already showing " + e.name); return; }
+            if (e.key == current && switchingKey.empty() && home != Home::SteamVR) { say("Already showing " + e.name); return; }
             if (!setCurrent(e)) { say("Couldn't switch (is ~/frame-home writable?)", true, 3); return; }
             current = currentKey();
+            if (home == Home::SteamVR) restartAsked = true;
             // Frame Home fades out, loads and fades in: a few seconds.
             switchingKey = e.key;
             switchStart = now;
@@ -2022,7 +2075,7 @@ int runPanel() {
     vr::VR_Init(&ierr, vr::VRApplication_Overlay);
     if (ierr != vr::VRInitError_None) { LOG("VR_Init: %s", vr::VR_GetVRInitErrorAsEnglishDescription(ierr)); return 1; }
     vr::VROverlayHandle_t ov = vr::k_ulOverlayHandleInvalid, icon = vr::k_ulOverlayHandleInvalid;
-    vr::EVROverlayError oe = vr::VROverlay()->CreateDashboardOverlay(kAppKey, "Environments", &ov, &icon);
+    vr::EVROverlayError oe = vr::VROverlay()->CreateDashboardOverlay(kAppKey, std::getenv("GAMESCOPE_WAYLAND_DISPLAY") ? "Frame Home" : "Environments", &ov, &icon);
     if (oe != vr::VROverlayError_None) { LOG("CreateDashboardOverlay: %s", vr::VROverlay()->GetOverlayErrorNameFromEnum(oe)); vr::VR_Shutdown(); return 1; }
     vr::VROverlay()->SetOverlayWidthInMeters(ov, 2.4f);
     vr::VROverlay()->SetOverlayInputMethod(ov, vr::VROverlayInputMethod_Mouse);
@@ -2033,6 +2086,13 @@ int runPanel() {
         vr::VROverlay()->SetOverlayRaw(icon, ic.data(), kDashIconSize, kDashIconSize, 4);
     }
     Panel panel;
+#ifdef __linux__
+    panel.shell = std::getenv("GAMESCOPE_WAYLAND_DISPLAY") != nullptr;
+    if (panel.shell) {
+        panel.apps = steamlibrary::installed();
+        panel.page = Panel::kAppsPage;
+    }
+#endif
     panel.loadFonts();
     std::string lastScan;
     auto rescan = [&]() {
@@ -2071,6 +2131,8 @@ int runPanel() {
     // The compositor layer is installed (the Frame always; a PC once Frame Home is installed there): its folder
     // (rootDir()/layer) is the marker. The layer draws the home in Aurora's place and frame-home --system renders it.
     const bool systemEnv = fs::exists(rootDir() / "layer");
+    panel.systemEnvironment = systemEnv;
+    const fs::path steamVrEnvironment = rootDir() / "layer" / "steamvr";
     // (Frame Home uninstalled from a PC: its manifest is gone, and SteamVR's settings are left as the uninstall put them)
     const bool homeInstalled = systemEnv || fs::exists(rootDir() / "frame-home.vrmanifest");
     if (!systemEnv && homeInstalled) {
@@ -2081,7 +2143,7 @@ int runPanel() {
         }
         if (vr::VRSettings()->GetInt32(vr::k_pch_SteamVR_Section, "environmentMode", &se) != 0)
             vr::VRSettings()->SetInt32(vr::k_pch_SteamVR_Section, "environmentMode", 0, &se);   // the background, not Aurora
-    } else {
+    } else if (systemEnv && !fs::exists(steamVrEnvironment)) {
         vr::EVRSettingsError se = vr::VRSettingsError_None;
         if (vr::VRSettings()->GetBool(vr::k_pch_SteamVR_Section, "enableHomeApp", &se)) {
             vr::VRSettings()->SetBool(vr::k_pch_SteamVR_Section, "enableHomeApp", false, &se);
@@ -2130,7 +2192,7 @@ int runPanel() {
             systemPid = -1;
         }
         std::error_code ec;
-        if (fs::exists(rootDir() / "layer" / "off", ec)) return;               // the layer is off: Aurora
+        if (fs::exists(steamVrEnvironment, ec) || fs::exists(rootDir() / "layer" / "off", ec)) return;               // the layer is off: Aurora
         if (now - lastSpawn < std::chrono::seconds(5)) return;                // a crash loop doesn't spin
         lastSpawn = now;
         // Still running from a panel before this one (the panel restarted): keep it, never a second renderer.
@@ -2204,8 +2266,28 @@ int runPanel() {
     auto homeRunning = [&] { return systemEnv ? systemPid > 0 && homeos::alive(systemPid) : !homeos::runningCopies("frame-home").empty(); };
     auto homeTick = [&](std::chrono::steady_clock::time_point now) {
         std::error_code ec;
+        if (panel.steamVrAsked) {
+            panel.steamVrAsked = false;
+            if (std::ofstream marker(steamVrEnvironment); marker) {
+                restarting = false;
+                if (systemPid > 0 && homeos::alive(systemPid)) homeos::stop(systemPid, false);
+                panel.say("Choose Aurora or Image Reprojection in SteamVR settings", false, 5);
+            } else {
+                panel.say("Couldn't switch environments", true);
+            }
+        }
         if (panel.restartAsked) {
             panel.restartAsked = false;
+            if (systemEnv && fs::exists(steamVrEnvironment, ec)) {
+                vr::EVRSettingsError modeError = vr::VRSettingsError_None, appError = vr::VRSettingsError_None;
+                vr::VRSettings()->SetInt32(vr::k_pch_SteamVR_Section, "environmentMode", 1, &modeError);
+                vr::VRSettings()->SetBool(vr::k_pch_SteamVR_Section, "enableHomeApp", false, &appError);
+                if (modeError != vr::VRSettingsError_None || appError != vr::VRSettingsError_None ||
+                    !fs::remove(steamVrEnvironment, ec)) {
+                    panel.say("Couldn't enable Frame Home", true);
+                    return true;
+                }
+            }
             restarting = true;
             restartAt = now;
             restartingPid = systemPid;
@@ -2244,7 +2326,8 @@ int runPanel() {
                                       : homeRunning() && now - lastSpawn > std::chrono::seconds(2))))
             restarting = false;
         const bool alive = homeRunning();
-        const Panel::Home h = restarting ? Panel::Home::Restarting : systemEnv && fs::exists(rootDir() / "layer" / "off", ec) ? Panel::Home::TurnedOff
+        const Panel::Home h = systemEnv && fs::exists(steamVrEnvironment, ec) ? Panel::Home::SteamVR
+                            : restarting ? Panel::Home::Restarting : systemEnv && fs::exists(rootDir() / "layer" / "off", ec) ? Panel::Home::TurnedOff
                             : alive ? Panel::Home::Running : Panel::Home::Stopped;
         if (h != panel.home) { panel.home = h; return true; }
         return false;
@@ -2281,6 +2364,8 @@ int runPanel() {
         const std::vector<Env> envs = scanEnvs();
         if (envs.empty()) return;
         const std::string cur = currentKey();
+        std::error_code selectionError;
+        if (cur.empty() && fs::file_size(rootDir() / "current", selectionError) == 0 && !selectionError) return;
         const Env* e = &envs.front();
         for (const Env& x : envs) if (x.key == cur) e = &x;
         std::string want = e->key;
@@ -2318,12 +2403,12 @@ int runPanel() {
     auto lastPoll = std::chrono::steady_clock::now(), lastHomeCheck = lastPoll;
     double lastTick = Panel::clockNow(), lastUpload = 0;
     while (!g_quit) {
-        if (const auto t = std::chrono::steady_clock::now(); t - lastHomeCheck > std::chrono::milliseconds(500) || panel.restartAsked) {
+        if (const auto t = std::chrono::steady_clock::now(); t - lastHomeCheck > std::chrono::milliseconds(500) || panel.restartAsked || panel.steamVrAsked) {
             lastHomeCheck = t;
-            if (!panel.restartAsked) keepSystem(t);
+            if (!panel.restartAsked && !panel.steamVrAsked) keepSystem(t);
             dirty |= homeTick(t);
             keepBackground();
-            g_updates.tick();
+            if (!panel.shell) g_updates.tick();
             const Updates::State us = g_updates.get();
             if (us == Updates::State::Failed) {   // said once; the button stays for another try
                 std::string err;
@@ -2367,7 +2452,12 @@ int runPanel() {
             }
         }
         // Process-wide events (SteamVR asking us to quit).
-        while (vr::VRSystem()->PollNextEvent(&ev, sizeof ev)) if (ev.eventType == vr::VREvent_Quit) g_quit = 1;
+        while (vr::VRSystem()->PollNextEvent(&ev, sizeof ev)) {
+            if (ev.eventType == vr::VREvent_Quit) g_quit = 1;
+            if (panel.shell && ev.eventType == vr::VREvent_DashboardActivated &&
+                !vr::VROverlay()->IsActiveDashboardOverlay(ov))
+                vr::VROverlay()->ShowDashboard(kAppKey);
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now - lastPoll > std::chrono::seconds(2)) {
             lastPoll = now;
@@ -2426,7 +2516,7 @@ int runInstall() {
                             << "\",\n    \"binary_path_windows\": \"" << self
                             << "\",\n    \"binary_path_linux_arm\": \"" << self
                             << "\",\n    \"arguments\": \"\",\n    \"is_dashboard_overlay\": true,\n"
-                               "    \"strings\": { \"en_us\": { \"name\": \"Environments\",\n"
+                               "    \"strings\": { \"en_us\": { \"name\": \"Frame Home\",\n"
                                "      \"description\": \"Switch SteamVR's environment (Frame Home)\" } }\n  } ]\n}\n";
     if (!homeos::steamVrRunning()) { LOG("SteamVR isn't running: the installer registers the panel in its config files"); return 3; }
     vr::EVRInitError ierr = vr::VRInitError_None;
@@ -2452,14 +2542,53 @@ int runUninstall() {
     vr::EVRInitError ierr = vr::VRInitError_None;
     vr::VR_Init(&ierr, vr::VRApplication_Utility);
     if (ierr != vr::VRInitError_None) { LOG("VR_Init: %s (SteamVR not running)", vr::VR_GetVRInitErrorAsEnglishDescription(ierr)); return 3; }
-    vr::VRApplications()->SetApplicationAutoLaunch(kAppKey, false);
+    vr::IVRApplications* apps = vr::VRApplications();
+    bool ok = true;
     std::error_code ec;
-    if (fs::exists(manifest, ec)) vr::VRApplications()->RemoveApplicationManifest(fs::absolute(manifest).u8string().c_str());
-    fs::remove(manifest, ec);
+    auto removeManifest = [&](const fs::path& file, const char* key) {
+        if (!fs::exists(file) || !apps->IsApplicationInstalled(key)) return;
+        const vr::EVRApplicationError result = apps->RemoveApplicationManifest(fs::absolute(file).u8string().c_str());
+        if (result != vr::VRApplicationError_None) {
+            LOG("couldn't remove %s: %s", key, apps->GetApplicationsErrorNameFromEnum(result));
+            ok = false;
+        }
+    };
+    if (apps->IsApplicationInstalled(kAppKey)) {
+        const vr::EVRApplicationError result = apps->SetApplicationAutoLaunch(kAppKey, false);
+        if (result != vr::VRApplicationError_None) {
+            LOG("couldn't disable auto-launch: %s", apps->GetApplicationsErrorNameFromEnum(result));
+            ok = false;
+        }
+    }
     homeos::stopCopies("frame-switcher");
+    if (fs::exists(rootDir() / "layer", ec)) {
+        removeManifest(rootDir() / "frame-environment.vrmanifest", "framehome.environment");
+        removeManifest(rootDir() / "frame-home.vrmanifest", "openvr.tool.steamvr_environments");
+        const fs::path file = rootDir() / "steamvr-environment-before.json";
+        try {
+            const auto before = fs::exists(file, ec) ? tinyjson::parse(readText(file)) : tinyjson::Value(tinyjson::Type::Object);
+            vr::IVRSettings* settings = vr::VRSettings();
+            for (const char* key : {"enableHomeApp", "environmentMode", "globalActionSetPriority"}) {
+                vr::EVRSettingsError error = vr::VRSettingsError_None;
+                const auto& value = before[key];
+                if (value.isBool()) settings->SetBool(vr::k_pch_SteamVR_Section, key, value.boolVal, &error);
+                else if (value.isInt()) settings->SetInt32(vr::k_pch_SteamVR_Section, key, static_cast<int32_t>(value.asInt()), &error);
+                else settings->RemoveKeyInSection(vr::k_pch_SteamVR_Section, key, &error);
+                if (error != vr::VRSettingsError_None && error != vr::VRSettingsError_UnsetSettingHasNoDefault) {
+                    LOG("couldn't restore SteamVR setting %s (%d)", key, static_cast<int>(error));
+                    ok = false;
+                }
+            }
+        } catch (const std::exception& error) {
+            LOG("couldn't read original SteamVR settings: %s", error.what());
+            ok = false;
+        }
+    }
+    removeManifest(manifest, kAppKey);
+    if (ok) fs::remove(manifest, ec);
     vr::VR_Shutdown();
-    LOG("the Environments panel is off SteamVR");
-    return 0;
+    if (ok) LOG("the Environments panel is off SteamVR");
+    return ok && !ec ? 0 : 1;
 }
 
 // Is somebody looking at Frame Home? It draws at the display's rate then, and a frame a second when nobody is (the
@@ -2693,7 +2822,11 @@ int main(int argc, char** argv) {
         panel.current = currentKey();
         panel.now = Panel::clockNow();
         const int hover = argc > 3 ? std::atoi(argv[3]) : -1;
-        if (argc > 4) panel.page = std::clamp(std::atoi(argv[4]), 0, 3);
+        if (argc > 4) panel.page = std::clamp(std::atoi(argv[4]), 0, Panel::kAppsPage);
+        if (panel.page == Panel::kAppsPage) {
+            panel.shell = true;
+            panel.apps = steamlibrary::installed();
+        }
         if (panel.page == 3) panel.imports = scanImports();
         panel.perf.fromJson(readText(rootDir() / "settings.json"));
         panel.dbg.fromJson(readText(rootDir() / "debug.json"));

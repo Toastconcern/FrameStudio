@@ -8,7 +8,7 @@
 # headset's name on the network; an IP works too, e.g. steamos@192.168.1.50). Environments (.fenv) given are
 # copied into its selector as well; the first .fenv is the one shown. Bundles (.fbundle) are copied as they are and
 # the headset's Environments panel unpacks them into their environments (they never change the one shown).
-# --uninstall gives the environment back to SteamVR (files stay).
+# --uninstall removes Frame Home and gives the environment back to SteamVR.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 PAYLOAD="$HERE/payload"
@@ -69,6 +69,6 @@ if [ "$MODE" = install ]; then
     fi
 else
     # (never installed from a copy like this one: Frame Home itself puts SteamVR's environment back)
-    ssh "$HOST" "if [ -f frame-home/.install/frame/install.sh ]; then sh frame-home/.install/frame/install.sh uninstall; else frame-home/bin/frame-home --uninstall; fi"
+    ssh "$HOST" "if [ -f frame-home/uninstall.sh ]; then sh frame-home/uninstall.sh uninstall; elif [ -f frame-home/.install/frame/install.sh ]; then sh frame-home/.install/frame/install.sh uninstall; elif [ -x frame-home/bin/frame-home ]; then frame-home/bin/frame-home --uninstall; fi"
 fi
 say "done"

@@ -548,6 +548,9 @@ private:
     VkPipeline debugPipeline(const Program& p, int mode);
     void drawDebug(const GpuMesh& gm, int mode, const float color[4], const EyeView eyes[2], bool nudge);
     std::unordered_set<int> dynamicScene_;
+    std::vector<size_t> dynamicGpuMeshes_;                  // uploaded animated meshes, in draw order
+    size_t lastSkeletalMeshCount_ = 0;
+    float lastSkeletalTime_ = 0;
     // cpu: tints, matrices, bounds and which meshes rebuild (no GPU memory); upload: those rebuilds and the bones,
     // into what the GPU reads (only once the frame before is done with them).
     void refreshDynamicMeshes(bool cpu, bool upload);

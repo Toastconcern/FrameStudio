@@ -91,6 +91,10 @@ public:
         vr::IVRInput* in = vr::VRInput();
         if (!in || in->SetActionManifestPath(fs::absolute(dir / "actions.json").u8string().c_str()) != vr::VRInputError_None) return false;
         in->GetActionSetHandle("/actions/main", &set_);
+        if (in->GetInputSourceHandle("/user/hand/right", &handSource_[0]) != vr::VRInputError_None)
+            handSource_[0] = vr::k_ulInvalidInputValueHandle;
+        if (in->GetInputSourceHandle("/user/hand/left", &handSource_[1]) != vr::VRInputError_None)
+            handSource_[1] = vr::k_ulInvalidInputValueHandle;
         in->GetActionHandle("/actions/main/in/left_stick", &leftStick_);
         in->GetActionHandle("/actions/main/in/right_stick", &rightStick_);
         in->GetActionHandle("/actions/main/in/right_aim", &rightAim_);
@@ -178,6 +182,17 @@ public:
         return true;
     }
     void setPoseValid(bool v) { poseValid_ = v; }
+    void setControllerInputEnabled(bool enabled) {
+        if (controllerInputEnabled_ == enabled) return;
+        controllerInputEnabled_ = enabled;
+        if (enabled) return;
+        if (aiming_) dropAim();
+        if (blinkT_ >= 0) blinkIn();
+        blinkT_ = slideT_ = -1;
+        vel_[0] = vel_[1] = 0;
+        walker_.stopWalking();
+        waitForNeutral_ = true;
+    }
     // Test hooks (tools/loco_test): what landing on a seat, and walking off it, do.
     void testSit(int seat, const float headT[16]) { float R[16], h[3]; rig(R); apply(R, &headT[12], h); sit(seat, R, headT, h); }
     void testWalkOff(const float headT[16]) { float R[16], h[3]; rig(R); apply(R, &headT[12], h); if (seated_ >= 0) standUp(h, true); }
@@ -263,6 +278,10 @@ public:
         checkEyeHeight(dt, headT[13]);
         guide_.seats.clear();
         guide_.pointer = false;
+        if (!poseValid_) {
+            if (aiming_) dropAim();
+            return;
+        }
         if (gravityMode_ && !ok_ && !test_) {   // no controllers: the walker still holds you to the ground (and lets you fall)
             float h[16];
             std::copy(headT, headT + 16, h);
@@ -277,32 +296,42 @@ public:
         if (ok_ || test_) {
             vr::InputAnalogActionData_t l = {}, r = {};
             bool trig[2] = {false, false};
+            bool inputRead = test_;
             if (ok_) {
                 vr::VRActiveActionSet_t active = {};
                 active.ulActionSet = set_;
-                vr::VRInput()->UpdateActionState(&active, sizeof active, 1);
-                vr::VRInput()->GetAnalogActionData(leftStick_, &l, sizeof l, vr::k_ulInvalidInputValueHandle);
-                vr::VRInput()->GetAnalogActionData(rightStick_, &r, sizeof r, vr::k_ulInvalidInputValueHandle);
-                for (int h = 0; h < 2; ++h) {
-                    vr::InputDigitalActionData_t b = {};
-                    if (trigger_[h] && vr::VRInput()->GetDigitalActionData(trigger_[h], &b, sizeof b, vr::k_ulInvalidInputValueHandle) == vr::VRInputError_None)
-                        trig[h] = b.bActive && b.bState;
+                vr::IVRInput* input = vr::VRInput();
+                inputRead = input->UpdateActionState(&active, sizeof active, 1) == vr::VRInputError_None;
+                if (inputRead && controllerInputEnabled_) {
+                    // A gamepad can have its own Steam Input binding. Only read the corresponding VR hand.
+                    auto readStick = [&](vr::VRActionHandle_t action, vr::InputAnalogActionData_t& stick, int hand) {
+                        if (handSource_[hand] != vr::k_ulInvalidInputValueHandle &&
+                            input->GetAnalogActionData(action, &stick, sizeof stick, handSource_[hand]) != vr::VRInputError_None)
+                            stick = {};
+                    };
+                    readStick(leftStick_, l, 1);
+                    readStick(rightStick_, r, 0);
+                    for (int h = 0; h < 2; ++h) {
+                        vr::InputDigitalActionData_t button = {};
+                        if (trigger_[h] && handSource_[h] != vr::k_ulInvalidInputValueHandle &&
+                            input->GetDigitalActionData(trigger_[h], &button, sizeof button, handSource_[h]) == vr::VRInputError_None)
+                            trig[h] = button.bActive && button.bState;
+                    }
                 }
-                if (l.bActive != ownInput_) { ownInput_ = l.bActive; std::fprintf(stderr, "frame-home: controller input %s\n", ownInput_ ? "ours" : "taken (Steam menu open?)"); }
+                if (l.bActive != ownInput_) { ownInput_ = l.bActive; std::fprintf(stderr, "frame-home: left hand input %s\n", ownInput_ ? "active" : "inactive"); }
             } else {
                 l.bActive = r.bActive = true;
                 l.x = testIn_[0]; l.y = testIn_[1]; r.x = testIn_[2]; r.y = testIn_[3];
                 trig[0] = testTrig_[0]; trig[1] = testTrig_[1];
             }
-            // The Steam menu open: the controllers are the menu's (pointing at and clicking the dock), not the home's.
-            // An aim in progress is dropped, not jumped to (the stick reads as let go).
-            menuAim_ = false;
-            bool menu = false;
-            if (ok_ && vr::VROverlay() && vr::VROverlay()->IsDashboardVisible()) {
-                l.bActive = r.bActive = false;
-                menu = true;
-                if (aiming_) dropAim();
-            }
+            // A stick or trigger held through a focus change must be released before it can control Frame Home.
+            if (controllerInputEnabled_ && waitForNeutral_ && inputRead &&
+                (!l.bActive || std::hypot(l.x, l.y) < 0.2f) && (!r.bActive || std::hypot(r.x, r.y) < 0.2f) &&
+                !trig[0] && !trig[1])
+                waitForNeutral_ = false;
+            const bool blocked = !controllerInputEnabled_ || waitForNeutral_;
+            if (blocked) l.bActive = r.bActive = trig[0] = trig[1] = false;
+            if (!r.bActive && aiming_) dropAim();
             // Walk: the stick in the direction the head faces (flattened). Seated, it stands you up first. Walking
             // off, the stick is dead (a teleport-only user with a worn stick doesn't drift); mid-dash or blink too.
             const bool walk = l.bActive && walk_ != 0 && slideT_ < 0 && blinkT_ < 0;
@@ -376,10 +405,10 @@ public:
             }
             // Seats: pointing a hand at one lights it; that hand's trigger (pressed now) sits you in it.
             for (int h = 0; h < 2; ++h) {
-                const bool press = trig[h] && !trigHeld_[h] && !menu;
+                const bool press = trig[h] && !trigHeld_[h];
                 trigHeld_[h] = trig[h];
                 pointed_[h] = -1;
-                if (menu || (h == 0 && aiming_) || world_.seats.empty()) continue;   // the right hand is aiming the arc
+                if (blocked || (h == 0 && aiming_) || world_.seats.empty()) continue;   // the right hand is aiming the arc
                 float m[12];
                 if (!(h == 0 ? handPose(m) : leftPose(m))) continue;
                 float o[3], d[3];
@@ -716,19 +745,20 @@ private:
 
     void dropAim() { aiming_ = valid_ = guide_.aiming = false; if (ring_ && vr::VROverlay()) vr::VROverlay()->HideOverlay(ring_); }
 
-    // The right hand's aim (3x4 row-major, tracking space): the controller, the test's, or the menu's.
+    // The right hand's aim (3x4 row-major, tracking space).
     bool handPose(float m[12]) const {
         if (test_) { if (testAimOk_) std::copy(testAim_, testAim_ + 12, m); return testAimOk_; }
         vr::InputPoseActionData_t pose = {};
-        if (vr::VRInput()->GetPoseActionDataForNextFrame(rightAim_, vr::TrackingUniverseStanding, &pose, sizeof pose, vr::k_ulInvalidInputValueHandle) == vr::VRInputError_None &&
+        if (handSource_[0] != vr::k_ulInvalidInputValueHandle &&
+            vr::VRInput()->GetPoseActionDataForNextFrame(rightAim_, vr::TrackingUniverseStanding, &pose, sizeof pose, handSource_[0]) == vr::VRInputError_None &&
             pose.bActive && pose.pose.bPoseIsValid) { std::memcpy(m, pose.pose.mDeviceToAbsoluteTracking.m, 12 * sizeof(float)); return true; }
-        if (menuAim_) { std::memcpy(m, menuAimPose_, 12 * sizeof(float)); return true; }
         return false;
     }
     bool leftPose(float m[12]) const {
         if (test_) { if (testLeftOk_) std::copy(testLeft_, testLeft_ + 12, m); return testLeftOk_; }
         vr::InputPoseActionData_t pose = {};
-        if (!leftAim_ || vr::VRInput()->GetPoseActionDataForNextFrame(leftAim_, vr::TrackingUniverseStanding, &pose, sizeof pose, vr::k_ulInvalidInputValueHandle) != vr::VRInputError_None ||
+        if (!leftAim_ || handSource_[1] == vr::k_ulInvalidInputValueHandle ||
+            vr::VRInput()->GetPoseActionDataForNextFrame(leftAim_, vr::TrackingUniverseStanding, &pose, sizeof pose, handSource_[1]) != vr::VRInputError_None ||
             !pose.bActive || !pose.pose.bPoseIsValid) return false;
         std::memcpy(m, pose.pose.mDeviceToAbsoluteTracking.m, 12 * sizeof(float));
         return true;
@@ -743,8 +773,8 @@ private:
     bool standArmed_ = false;                                     // seated: the left stick has been back at centre
     float seatRigY_ = 0;
     bool ownInput_ = false;
-    bool menuAim_ = false;
-    float menuAimPose_[12] = {};
+    bool controllerInputEnabled_ = true, waitForNeutral_ = false;
+    vr::VRInputValueHandle_t handSource_[2] = {vr::k_ulInvalidInputValueHandle, vr::k_ulInvalidInputValueHandle};
     float lift_ = 0, lowTime_ = 0, seenTime_ = 0;
     bool poseValid_ = true;
     bool liftDecided_ = false;

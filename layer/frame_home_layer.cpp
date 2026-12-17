@@ -3,9 +3,8 @@
 //
 // The compositor draws Aurora itself (no app), which is why Aurora has no dock entry, shows at boot, during game
 // loads and behind the Steam menu, keeps the controllers visible and works with passthrough. This layer keeps all of
-// that and swaps only the picture: every pipeline built with Aurora's vertex shader gets a twin with env_ps.frag,
-// which shows the newest frame Frame Home (frame-home --system) rendered of your home (see src/env_share.h). Aurora's
-// other pieces (pipelines whose fragment shader is an Aurora one on another vertex shader) are skipped while it shows.
+// that and swaps only the picture: Aurora's sky, horizon and floor pipelines get twins with env_ps.frag, which shows
+// the newest frame Frame Home rendered of your home (see src/env_share.h). Aurora's other pieces are skipped.
 //
 // Safety:
 //   active only in a process named "vrcompositor"; everywhere else a pure pass-through
@@ -44,6 +43,11 @@
 #define FH_EXPORT extern "C" __attribute__((visibility("default")))
 
 namespace {
+
+constexpr uint32_t kBackgroundShader[] = {
+#include "env_background_spv.inc"
+};
+constexpr uint32_t kBackgroundVertices = 64 * 64 * 6;   // matches the grid in env_background.vert
 
 // ── process / files ─────────────────────────────────────────────────────────────────────────────
 
@@ -176,7 +180,11 @@ std::unordered_map<VkPipelineLayout, LayoutInfo> g_layouts;
 // Each Aurora pipeline's twin comes in two kinds, for the two kinds of frame Frame Home may send: plain images, and
 // subsampled ones (its foveated pass's own output, read through a subsampled sampler that smooths the coarse regions).
 // A subsampled sampler must be fixed in the set layout, so each kind has its own set layout and pipeline.
-struct TwinPipeline { VkPipeline pipeline = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; };
+struct TwinPipeline {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    bool background = false;
+};
 struct Twin { TwinPipeline plain, subsampled; };
 std::unordered_map<VkPipeline, Twin> g_twins;             // Aurora pipeline -> ours
 std::unordered_set<VkPipeline> g_skip;                     // other Aurora pieces: not drawn while the home shows
@@ -209,6 +217,7 @@ std::unordered_map<VkCommandBuffer, VkPipeline> g_bound;   // graphics pipeline 
 std::unordered_map<VkPipeline, std::string> g_names;       // vertex + fragment shader names (trace)
 std::atomic<int> g_traceDraws{0};                           // ~/frame-home/layer/trace: log this many draws
 std::atomic<bool> g_off{false};
+std::atomic<bool> g_useSteamVr{false};
 std::atomic<bool> g_startedOff{false};   // off as this compositor started: none of our pipelines exist
 
 // Our objects on the compositor's device.
@@ -226,7 +235,11 @@ std::atomic<bool> g_startedOff{false};   // off as this compositor started: none
 // the first compositor command buffer that draws a frame newer than the slot last acquired (acquiredFrame[]): once per
 // Frame Home frame, never per draw. GENERAL to GENERAL on both sides (no layout transition), so an older Frame Home
 // that doesn't release pairs with this layer as before, and an older layer that doesn't acquire with a newer Frame Home.
-struct Use { uint32_t slots = 0; uint64_t frame[envshare::kSlots] = {}; };   // a command buffer's draws: which slots, which frames
+struct Use {
+    uint32_t slots = 0;
+    uint64_t frame[envshare::kSlots] = {};
+    bool background = false;
+};
 struct Gen {
     uint32_t generation = 0;
     uint32_t layers = 1;
@@ -246,6 +259,7 @@ constexpr size_t kMaxRetired = 2;   // a compositor that never re-records a comm
 struct Ours {
     DeviceData* d = nullptr;
     VkShaderModule fragment = VK_NULL_HANDLE;
+    VkShaderModule backgroundVertex = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayoutSubsampled = VK_NULL_HANDLE;   // (null: this device can't sample subsampled images)
     VkSampler sampler = VK_NULL_HANDLE, subsampledSampler = VK_NULL_HANDLE;
@@ -394,6 +408,11 @@ bool ensureBase(DeviceData* d) {
     smi.codeSize = spv.size();
     smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
     if (d->CreateShaderModule(d->device, &smi, nullptr, &g_ours.fragment) != VK_SUCCESS) return false;
+    smi.codeSize = sizeof kBackgroundShader;
+    smi.pCode = kBackgroundShader;
+    VkShaderModule background = VK_NULL_HANDLE;
+    if (d->CreateShaderModule(d->device, &smi, nullptr, &background) == VK_SUCCESS) g_ours.backgroundVertex = background;
+    else logf("couldn't create the Frame Home background shader");
     VkDescriptorSetLayoutBinding b[2] = {};
     b[0].binding = 0; b[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; b[0].descriptorCount = 1; b[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     b[1].binding = 1; b[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; b[1].descriptorCount = 1; b[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -597,7 +616,8 @@ void importPending(DeviceData* d, VkQueue) {
 // (written by the socket thread, read by the compositor's: steady_clock ticks, atomic)
 std::atomic<std::chrono::steady_clock::rep> g_disconnectedAt{0};
 int liveSlot() {   // (g_oursMutex held)
-    if (g_off || !g_ours.cur || !g_ours.state) return -1;
+    if (g_off || g_useSteamVr || !g_ours.cur || !g_ours.state ||
+        envshare::steamVrBackground(g_ours.state, g_ours.stateSize)) return -1;
     if (!g_connected)   // Frame Home restarting (a setting that rebuilds the renderer): hold its last frame a moment
         return std::chrono::steady_clock::now() - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(g_disconnectedAt.load())) <
                        std::chrono::seconds(3) ? g_ours.lastGood : -1;
@@ -795,12 +815,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice d, VkPipelineCac
     if (r != VK_SUCCESS || g_off) return r;
     for (uint32_t i = 0; i < n; ++i) {
         std::string vs, fs;
-        int fsIndex = -1;
+        int vsIndex = -1, fsIndex = -1;
         LayoutInfo li;
         {
             std::lock_guard<std::mutex> l(g_mutex);
             for (uint32_t s = 0; s < ci[i].stageCount; ++s) {
-                if (ci[i].pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT) vs = moduleName(ci[i].pStages[s].module);
+                if (ci[i].pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT) { vs = moduleName(ci[i].pStages[s].module); vsIndex = static_cast<int>(s); }
                 if (ci[i].pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT) { fs = moduleName(ci[i].pStages[s].module); fsIndex = static_cast<int>(s); }
             }
             auto it = g_layouts.find(ci[i].layout);
@@ -814,10 +834,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice d, VkPipelineCac
             std::lock_guard<std::mutex> l(g_mutex);
             g_camera.insert(out[i]);
         }
-        if (vs == "distort_geom_aurora_vs" && fsIndex >= 0) {
+        if ((vs == "distort_geom_aurora_vs" || vs == "distort_geom_floor_auroralit_vs") && fsIndex >= 0) {
             if (li.sets.size() != 1 || !ensureBase(dd)) { logf("Aurora pipeline (%s) with %zu sets: left alone", fs.c_str(), li.sets.size()); continue; }
-            // Twin: same everything, our fragment shader, and our set 1 (of the given kind) on their layout.
-            auto makeTwin = [&](VkDescriptorSetLayout ourSet) -> TwinPipeline {
+            // The reconstructed-room path can have gaps between its floor and horizon. Draw the home across
+            // the eye view in the first horizon pass, before SteamVR draws controllers and overlays.
+            const bool background = fs == "distort_geom_aurora_horizon_sky_notexture_ps" && g_ours.backgroundVertex &&
+                ci[i].stageCount == 2 && ci[i].pRasterizationState;
+            // Keep SteamVR's pipeline state and add our frame sampler at set 1.
+            auto makeTwin = [&](VkDescriptorSetLayout ourSet, bool useBackground) -> TwinPipeline {
                 TwinPipeline t;
                 std::vector<VkDescriptorSetLayout> sets = li.sets;
                 sets.push_back(ourSet);
@@ -828,6 +852,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice d, VkPipelineCac
                 lci.pPushConstantRanges = li.push.data();
                 if (dd->CreatePipelineLayout(d, &lci, nullptr, &t.layout) != VK_SUCCESS) return TwinPipeline();
                 std::vector<VkPipelineShaderStageCreateInfo> stages(ci[i].pStages, ci[i].pStages + ci[i].stageCount);
+                if (useBackground) {
+                    stages[vsIndex].module = g_ours.backgroundVertex;
+                    stages[vsIndex].pName = "main";
+                    stages[vsIndex].pSpecializationInfo = nullptr;
+                }
                 stages[fsIndex].module = g_ours.fragment;
                 stages[fsIndex].pName = "main";
                 stages[fsIndex].pSpecializationInfo = nullptr;
@@ -838,22 +867,47 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice d, VkPipelineCac
                 tci.flags &= ~(VK_PIPELINE_CREATE_DERIVATIVE_BIT | VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT);
                 tci.basePipelineHandle = VK_NULL_HANDLE;
                 tci.basePipelineIndex = -1;
+                VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+                VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+                VkPipelineRasterizationStateCreateInfo raster;
+                VkPipelineDepthStencilStateCreateInfo depth;
+                if (useBackground) {
+                    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                    raster = *ci[i].pRasterizationState;
+                    raster.cullMode = VK_CULL_MODE_NONE;
+                    tci.pVertexInputState = &vi;
+                    tci.pInputAssemblyState = &ia;
+                    tci.pRasterizationState = &raster;
+                    if (ci[i].pDepthStencilState) {
+                        depth = *ci[i].pDepthStencilState;
+                        depth.depthTestEnable = depth.depthWriteEnable = depth.depthBoundsTestEnable = depth.stencilTestEnable = VK_FALSE;
+                        tci.pDepthStencilState = &depth;
+                    }
+                }
                 if (dd->CreateGraphicsPipelines(d, c, 1, &tci, nullptr, &t.pipeline) != VK_SUCCESS) {
                     dd->DestroyPipelineLayout(d, t.layout, nullptr);
                     return TwinPipeline();
                 }
+                t.background = useBackground;
                 return t;
             };
+            auto makeWithFallback = [&](VkDescriptorSetLayout ourSet) {
+                if (background) {
+                    TwinPipeline full = makeTwin(ourSet, true);
+                    if (full.pipeline) return full;
+                    logf("full-view Frame Home pipeline failed, using Aurora's geometry");
+                }
+                return makeTwin(ourSet, false);
+            };
             Twin t;
-            t.plain = makeTwin(g_ours.setLayout);
+            t.plain = makeWithFallback(g_ours.setLayout);
             if (!t.plain.pipeline) { logf("twin for %s failed: left alone", fs.c_str()); continue; }
-            if (g_ours.setLayoutSubsampled) t.subsampled = makeTwin(g_ours.setLayoutSubsampled);   // (none: plain frames only)
+            if (g_ours.setLayoutSubsampled) t.subsampled = makeWithFallback(g_ours.setLayoutSubsampled);
             std::lock_guard<std::mutex> l(g_mutex);
             g_twins[out[i]] = t;
             logf("Aurora pipeline %s: Frame Home twin ready%s", fs.c_str(), t.subsampled.pipeline ? " (plain and subsampled frames)" : "");
         } else if (fs.find("aurora") != std::string::npos || vs.find("floor") != std::string::npos || vs == "distort_panorama_vs") {
-            // Aurora's floor (its lighting and the ring at its edge) and its stars (the motes skybox, drawn as a
-            // panorama). Not the "reflect" passes: those draw the menu and dock.
+            // Auxiliary Aurora geometry, including the panorama behind the sky.
             std::lock_guard<std::mutex> l(g_mutex);
             g_skip.insert(out[i]);
             logf("Aurora piece %s + %s: hidden while Frame Home shows", vs.c_str(), fs.c_str());
@@ -891,7 +945,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoi
 // What to do with a draw: 0 as is, 1 replace with the twin (with `set`, of the kind `subsampled`), 2 skip. A twin
 // drawn holds the generation whose set it binds until the command buffer is re-begun, reset or freed (Gen::users).
 int drawAction(VkCommandBuffer cb, Twin& t, VkDescriptorSet& set, bool& subsampled, uint32_t& uboOffset) {
-    if (g_off || !g_imported) return 0;
+    if (g_off || g_useSteamVr || !g_imported) return 0;
     VkPipeline p;
     bool skip;
     {
@@ -913,6 +967,10 @@ int drawAction(VkCommandBuffer cb, Twin& t, VkDescriptorSet& set, bool& subsampl
     if (!t.plain.pipeline) return 2;
     Gen* g = g_ours.cur;
     if (g->subsampled && !t.subsampled.pipeline) return 0;   // (never imported so: import checks the twins can)
+    Use& u = g->users[cb];
+    const bool background = (g->subsampled ? t.subsampled : t.plain).background;
+    if (u.background && !background) return 2;
+    u.background |= background;
     if (!g_latchStamped) {   // the moment it took the frame
         g_latchStamped = true;
         g_ours.state->sampledNs.store(g_latchNs);
@@ -921,7 +979,6 @@ int drawAction(VkCommandBuffer cb, Twin& t, VkDescriptorSet& set, bool& subsampl
     uboOffset = g_latchRing * kUboStride;
     set = g->set[slot];
     subsampled = g->subsampled;
-    Use& u = g->users[cb];
     u.slots |= 1u << slot;
     u.frame[slot] = g_ours.shown[slot].frame;   // (the frame it shows: acquired ahead of this command buffer)
     return 1;
@@ -937,7 +994,8 @@ void drawTwin(VkCommandBuffer cb, const Twin& t, VkDescriptorSet set, bool subsa
     const TwinPipeline& k = subsampled ? t.subsampled : t.plain;
     dd->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, k.pipeline);
     dd->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, k.layout, 1, 1, &set, 1, &uboOffset);
-    draw();
+    if (k.background) dd->CmdDraw(cb, kBackgroundVertices, 1, 0, 0);
+    else draw();
     dd->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
 }
 
@@ -950,7 +1008,8 @@ void traceDraw(VkCommandBuffer cb, const char* kind, uint32_t n, int action) {
         auto it = g_bound.find(cb);
         if (it != g_bound.end()) { auto nm = g_names.find(it->second); if (nm != g_names.end()) name = nm->second; }
     }
-    logf("  %s %u [%s] %s", kind, n, action == 1 ? "HOME" : action == 2 ? "hidden" : "kept", name.c_str());
+    const char* result = action == 3 ? "HOME full view" : action == 1 ? "HOME" : action == 2 ? "hidden" : "kept";
+    logf("  %s %u [%s] %s", kind, n, result, name.c_str());
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
@@ -959,7 +1018,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic,
     bool subsampled = false;
     uint32_t off = 0;
     const int act = drawAction(cb, t, set, subsampled, off);
-    traceDraw(cb, "draw", vc, act);
+    traceDraw(cb, "draw", vc, act == 1 && (subsampled ? t.subsampled : t.plain).background ? 3 : act);
     switch (act) {
         case 1: drawTwin(cb, t, set, subsampled, off, [&] { dev(cb)->CmdDraw(cb, vc, ic, fv, fi); }); return;
         case 2: return;
@@ -977,7 +1036,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cb, uint32_t n, uint32
         std::lock_guard<std::mutex> ol(g_oursMutex);
         if (liveSlot() >= 0 && !cameraRecent()) act = 2;
     }
-    traceDraw(cb, "drawIndexed", n, act);
+    traceDraw(cb, "drawIndexed", n, act == 1 && (subsampled ? t.subsampled : t.plain).background ? 3 : act);
     switch (act) {
         case 1: drawTwin(cb, t, set, subsampled, off, [&] { dev(cb)->CmdDrawIndexed(cb, n, ic, fi, vo, fin); }); return;
         case 2: return;
@@ -993,6 +1052,7 @@ void onSubmit(VkQueue q) {
     const auto now = std::chrono::steady_clock::now();
     if (now - g_lastOffCheck > std::chrono::seconds(1)) {
         g_lastOffCheck = now;
+        g_useSteamVr = exists(dir() + "/steamvr");
         const bool off = exists(dir() + "/off");
         if (off != g_off) {
             g_off = off;
@@ -1313,6 +1373,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice pd, const VkDeviceC
         static std::once_flag once;
         std::call_once(once, [] {
             startHealth();
+            g_useSteamVr = exists(dir() + "/steamvr");
             g_starsIndices = starsIndexCount();
             logf("Aurora's stars: %u indices", g_starsIndices);
             if (!g_off) std::thread(serve).detach();
@@ -1348,6 +1409,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice d, const VkAllocationCallbacks
             if (g_ours.sampler) od->DestroySampler(d, g_ours.sampler, nullptr);
             if (g_ours.subsampledSampler) od->DestroySampler(d, g_ours.subsampledSampler, nullptr);
             if (g_ours.fragment) od->DestroyShaderModule(d, g_ours.fragment, nullptr);
+            if (g_ours.backgroundVertex) od->DestroyShaderModule(d, g_ours.backgroundVertex, nullptr);
             g_ours = Ours();
             g_latchNs = 0;
             g_latchSlot = -1;

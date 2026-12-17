@@ -101,7 +101,7 @@ struct Motion {
     float velocity[4] = {};               // the rig walking, tracking space of the frame (m/s, xyz)
 };
 
-constexpr uint32_t kStateVersion = 7;     // State::version once Frame Home writes slots under `seq` (v6 wrote kVersion)
+constexpr uint32_t kStateVersion = 8;     // State::version with a compositor passthrough flag for flat games
 struct State {
     uint32_t magic = kMagic, version = kStateVersion;
     std::atomic<uint32_t> latest{0xFFFFFFFFu};   // newest finished slot (0xFFFFFFFF none)
@@ -119,13 +119,13 @@ struct State {
     // the layer copies a slot only between two equal even counts, so it never takes half of one frame's pose and half
     // of the next's (a resize rewrites the slot the layer is still showing from the old images). See writeSlot().
     std::atomic<uint32_t> seq[kSlots] = {};
+    std::atomic<uint32_t> useSteamVrBackground{0}; // temporarily leave SteamVR's environment in place
 };
-// An older Frame Home's State ends before the fields added since (a v5 Hello: before `motion`; a v6 State before
-// `seq`). The layer maps only as much as it was sent: reading past the end of the shared memory would crash the
-// compositor. The Hello stays v6 (its layout didn't change): `version` in the State says v7, and the memfd's size
-// says whether `seq` is there at all, so an old layer with a new Frame Home (and the reverse) still pair up.
+// The Hello stays v6. Each State version adds fields at the end, so the layer can map only
+// the fields the producer included and older layers can still read their original offsets.
 constexpr size_t kStateV5Size = offsetof(State, motion);
 constexpr size_t kStateV6Size = offsetof(State, seq);
+constexpr size_t kStateV7Size = offsetof(State, useSteamVrBackground);
 
 // The layer: how much of the State a Frame Home sent may be mapped (0: less than its Hello's version promises, so
 // none), and whether it says how the view moves (v6 Motion). Whether its slots are under sequence counts is known
@@ -135,13 +135,21 @@ inline StateLayout stateLayout(uint32_t helloVersion, uint64_t fileSize) {
     StateLayout l;
     l.motion = helloVersion >= 6;
     const size_t need = l.motion ? kStateV6Size : kStateV5Size;
-    if (fileSize >= need) l.size = l.motion && fileSize >= sizeof(State) ? sizeof(State) : need;
+    if (fileSize >= need) {
+        l.size = need;
+        if (l.motion && fileSize >= kStateV7Size) l.size = kStateV7Size;
+        if (l.motion && fileSize >= sizeof(State)) l.size = sizeof(State);
+    }
     return l;
 }
 // A State mapped `mapped` bytes long has `seq` and Frame Home writes the slots under it: v7 in size and in what it
 // says (a bigger State from something else is still read the v6 way).
 inline bool seqlocked(const State* st, size_t mapped) {
-    return mapped >= sizeof(State) && st->magic == kMagic && st->version >= kStateVersion;
+    return mapped >= kStateV7Size && st->magic == kMagic && st->version >= 7;
+}
+
+inline bool steamVrBackground(const State* st, size_t mapped) {
+    return mapped >= sizeof(State) && st->version >= 8 && st->useSteamVrBackground.load() != 0;
 }
 
 // Word-by-word relaxed atomic copies of the seqlocked slot data (plain memcpy racing the other process is a data

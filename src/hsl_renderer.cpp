@@ -2830,8 +2830,9 @@ void HslRenderer::refreshDynamicMeshes(bool cpu, bool upload) {
     static const bool traceOn = std::getenv("FH_DYN_TRACE") != nullptr;   // diagnostics: what re-uploads (one frame in 600)
     static uint32_t traceFrame = 0;
     const bool trace = traceOn && traceFrame++ % 600 == 300;
-    for (auto& gm : meshes_) {
-        if (!gm.dynamic || gm.sceneIndex < 0 || static_cast<size_t>(gm.sceneIndex) >= scene_->meshes.size()) continue;
+    for (size_t mesh : dynamicGpuMeshes_) {
+        GpuMesh& gm = meshes_[mesh];
+        if (gm.sceneIndex < 0 || static_cast<size_t>(gm.sceneIndex) >= scene_->meshes.size()) continue;
         const MeshData& md = scene_->meshes[gm.sceneIndex];
         ++stats_.dynamicMeshes;
         std::memcpy(gm.color, md.curTint, sizeof gm.color);
@@ -2961,7 +2962,10 @@ void HslRenderer::finishStreaming() {
 
 // Skeletal animation: sample each rig's clip and write its joints' skin matrices into every mesh it drives.
 void HslRenderer::updateAnimations(float timeSec) {
-    if (!scene_ || scene_->anims.empty()) return;
+    if (!scene_ || scene_->anims.empty() || meshes_.empty()) return;
+    if (lastSkeletalMeshCount_ == meshes_.size() && lastSkeletalTime_ == timeSec) return;
+    lastSkeletalMeshCount_ = meshes_.size();
+    lastSkeletalTime_ = timeSec;
     std::vector<float> skin;
     for (const HslAnimGroup& g : scene_->anims) {
         sampleRendClip(g.skel, g.clip, timeSec, skin);
@@ -3017,21 +3021,25 @@ void HslRenderer::buildVertices(const Program& p, const MeshData& md, std::vecto
     const u32 nv = meshVerts(md);
     // (GPU-skinned: the vertex buffer carries the bind pose, the joints place it)
     const std::vector<float>& pos = md.skinBindPos.size() >= static_cast<size_t>(nv) * 3 ? md.skinBindPos : md.positions;
-    // Smooth normals from the triangles (MeshData carries positions/uvs, not normals).
-    normals.assign(static_cast<size_t>(nv) * 3, 0.0f);
-    for (size_t t = 0; t + 2 < md.indices.size(); t += 3) {
-        u32 a = md.indices[t], b = md.indices[t + 1], c = md.indices[t + 2];
-        if (a >= nv || b >= nv || c >= nv) continue;
-        const float* pa = &md.positions[a * 3]; const float* pb = &md.positions[b * 3]; const float* pc = &md.positions[c * 3];
-        float e1[3] = {pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]}, e2[3] = {pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]};
-        float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
-        for (u32 v : {a, b, c}) for (int k = 0; k < 3; ++k) normals[v * 3 + k] += n[k];
-    }
-    for (u32 v = 0; v < nv; ++v) {
-        float* n = &normals[v * 3];
-        float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-        if (l > 1e-12f) { n[0] /= l; n[1] /= l; n[2] /= l; } else { n[1] = 1; }
-    }
+    // Some shaders do not read normals, and most baked meshes already have them.
+    normals.clear();
+    const bool hasAuthoredNormals = md.normals.size() >= static_cast<size_t>(nv) * 3;
+    auto buildMissingNormals = [&] {
+        normals.assign(static_cast<size_t>(nv) * 3, 0.0f);
+        for (size_t t = 0; t + 2 < md.indices.size(); t += 3) {
+            u32 a = md.indices[t], b = md.indices[t + 1], c = md.indices[t + 2];
+            if (a >= nv || b >= nv || c >= nv) continue;
+            const float* pa = &md.positions[a * 3]; const float* pb = &md.positions[b * 3]; const float* pc = &md.positions[c * 3];
+            float e1[3] = {pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]}, e2[3] = {pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]};
+            float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+            for (u32 v : {a, b, c}) for (int k = 0; k < 3; ++k) normals[v * 3 + k] += n[k];
+        }
+        for (u32 v = 0; v < nv; ++v) {
+            float* n = &normals[v * 3];
+            float l = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (l > 1e-12f) { n[0] /= l; n[1] /= l; n[2] /= l; } else { n[1] = 1; }
+        }
+    };
 
     // Interleave every input the program declares, at the offsets/format the pipeline expects.
     vbo.assign(static_cast<size_t>(nv) * p.stride, 0);
@@ -3044,8 +3052,13 @@ void HslRenderer::buildVertices(const Program& p, const MeshData& md, std::vecto
             switch (a.role) {
                 case Role::Pos: std::memcpy(tmp, &pos[v * 3], 12); nfl = 3; break;
                 case Role::Normal: {                      // authored, as HSR feeds inNorm; computed only if absent
-                    const float* an = md.normals.size() >= static_cast<size_t>(nv) * 3 ? &md.normals[v * 3] : nullptr;
-                    std::memcpy(tmp, an && (an[0] != 0 || an[1] != 0 || an[2] != 0) ? an : &normals[v * 3], 12);
+                    const float* authored = hasAuthoredNormals ? &md.normals[v * 3] : nullptr;
+                    if (authored && (authored[0] != 0 || authored[1] != 0 || authored[2] != 0)) {
+                        std::memcpy(tmp, authored, 12);
+                    } else {
+                        if (normals.empty()) buildMissingNormals();
+                        std::memcpy(tmp, &normals[v * 3], 12);
+                    }
                     nfl = 3; break;
                 }
                 case Role::Tangent: {                     // authored xyzw (w = handedness)
@@ -3169,11 +3182,15 @@ bool HslRenderer::uploadMesh(const MeshData& md, int sceneIndex) {
                 w[4], w[5], w[6], w[8], w[9], w[10], w[12], w[13], w[14]);
         }
         for (const auto& a : p.attrs) LOG("    attr @%u size %u role %d fmt %d", a.offset, a.size, static_cast<int>(a.role), static_cast<int>(a.format));
-        for (u32 v = 0; v < std::min<u32>(nv, 4); ++v)
+        for (u32 v = 0; v < std::min<u32>(nv, 4); ++v) {
+            const float noNormal[3] = {};
+            const float* normal = md.normals.size() >= static_cast<size_t>(nv) * 3 ? &md.normals[v * 3] :
+                                  !normals.empty() ? &normals[v * 3] : noNormal;
             LOG("    v%u pos %.4f,%.4f,%.4f n %.4f,%.4f,%.4f uv %.4f,%.4f uv2 %.4f,%.4f", v, md.positions[v * 3], md.positions[v * 3 + 1],
-                md.positions[v * 3 + 2], normals[v * 3], normals[v * 3 + 1], normals[v * 3 + 2],
+                md.positions[v * 3 + 2], normal[0], normal[1], normal[2],
                 v * 2 + 1 < md.uvs.size() ? md.uvs[v * 2] : -1.f, v * 2 + 1 < md.uvs.size() ? md.uvs[v * 2 + 1] : -1.f,
                 v * 2 + 1 < md.uvs2.size() ? md.uvs2[v * 2] : -1.f, v * 2 + 1 < md.uvs2.size() ? md.uvs2[v * 2 + 1] : -1.f);
+        }
         for (u32 v = 0; v < std::min<u32>(nv, 2); ++v)
             if (md.normals.size() >= static_cast<size_t>(nv) * 3 && md.tangents.size() >= static_cast<size_t>(nv) * 4)
                 LOG("    v%u authored n %.4f,%.4f,%.4f t %.4f,%.4f,%.4f,%.0f", v, md.normals[v * 3], md.normals[v * 3 + 1], md.normals[v * 3 + 2],
@@ -3364,6 +3381,7 @@ bool HslRenderer::uploadMesh(const MeshData& md, int sceneIndex) {
         gm.lookHash = h | 1;
     }
     sceneToMesh_[sceneIndex] = meshes_.size();
+    if (gm.dynamic) dynamicGpuMeshes_.push_back(meshes_.size());
     meshes_.push_back(std::move(gm));
     return true;
 }
@@ -3607,6 +3625,8 @@ void HslRenderer::unload() {
     sel_.mesh = -1;
     sel_.edgeCount = sel_.triCount = 0;
     meshes_.clear();
+    dynamicGpuMeshes_.clear();
+    lastSkeletalMeshCount_ = 0;
     videos_.clear();                                       // (their images were the meshes', freed above)
     for (Batch& b : batches_) {   // (its set2 is its first part's, freed above; a sorted one's ibo is one of its sortIbo)
         destroy(b.gm.vbo);
